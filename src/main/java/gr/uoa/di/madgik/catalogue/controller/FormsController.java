@@ -30,10 +30,12 @@ import org.springframework.util.MultiValueMap;
 import org.springframework.util.StringUtils;
 import org.springframework.web.bind.annotation.*;
 
-import java.util.List;
-
+/**
+ * Model endpoints, under both {@code /forms/models} and {@code /models}, and the resource type preview under
+ * {@code /forms/resourceTypes} only.
+ */
 @RestController
-@RequestMapping(path = {"", "forms"}, produces = MediaType.APPLICATION_JSON_VALUE)
+@RequestMapping(produces = MediaType.APPLICATION_JSON_VALUE)
 public class FormsController {
 
     private final ModelService modelService;
@@ -43,28 +45,31 @@ public class FormsController {
     }
 
 
-    @PostMapping("models")
+    @PostMapping({"forms/models", "models"})
     public ResponseEntity<Model> addModel(@RequestBody Model model) {
         return new ResponseEntity<>(modelService.add(model), HttpStatus.CREATED);
     }
 
-    @PostMapping("resourceTypes")
+    /**
+     * Returns the resource type derived from the given model, without saving it.
+     */
+    @PostMapping("forms/resourceTypes")
     public ResponseEntity<ResourceType> createResourceType(@RequestBody Model model) {
-        return new ResponseEntity<>(modelService.generateResourceType(model), HttpStatus.CREATED);
+        return ResponseEntity.ok(modelService.generateResourceType(model));
     }
 
-    @PutMapping("models/{id}")
+    @PutMapping({"forms/models/{id}", "models/{id}"})
     public ResponseEntity<Model> updateModel(@PathVariable("id") String id, @RequestBody Model model) {
         return new ResponseEntity<>(modelService.update(id, model), HttpStatus.OK);
     }
 
-    @GetMapping("models/{id}")
+    @GetMapping({"forms/models/{id}", "models/{id}"})
     public ResponseEntity<Model> getModel(@PathVariable("id") String id) {
         return new ResponseEntity<>(modelService.get(id), HttpStatus.OK);
     }
 
     @BrowseParameters
-    @GetMapping("models")
+    @GetMapping({"forms/models", "models"})
     public ResponseEntity<Paging<Model>> getModels(@Parameter(hidden = true) @RequestParam MultiValueMap<String, Object> allRequestParams) {
         String resourceType = allRequestParams.get("resourceType") != null ? (String) allRequestParams.remove("resourceType").get(0) : null;
         FacetFilter ff = FacetFilter.from(allRequestParams);
@@ -74,20 +79,9 @@ public class FormsController {
         return new ResponseEntity<>(modelService.browse(ff), HttpStatus.OK);
     }
 
-    @DeleteMapping("models/{id}")
+    @DeleteMapping({"forms/models/{id}", "models/{id}"})
     public ResponseEntity<Void> deleteModel(@PathVariable("id") String id) {
         modelService.delete(id);
-        return new ResponseEntity<>(HttpStatus.OK);
-    }
-
-    @DeleteMapping("models")
-    public ResponseEntity<List<Model>> deleteAllModels() {
-        FacetFilter filter = new FacetFilter();
-        filter.setQuantity(1000);
-        List<Model> models = modelService.browse(filter).getResults();
-        for (Model model : models) {
-            modelService.delete(model.getId());
-        }
-        return new ResponseEntity<>(models, HttpStatus.OK);
+        return ResponseEntity.noContent().build();
     }
 }

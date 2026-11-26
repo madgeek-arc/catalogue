@@ -20,29 +20,36 @@ import com.sun.net.httpserver.HttpServer;
 import gr.uoa.di.madgik.catalogue.config.CatalogueLibProperties;
 import gr.uoa.di.madgik.catalogue.domain.DataRequest;
 import gr.uoa.di.madgik.catalogue.domain.Request;
+import gr.uoa.di.madgik.catalogue.http.PublicAddressGuard;
 import gr.uoa.di.madgik.registry.exception.ResourceException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
+import org.springframework.util.unit.DataSize;
 
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class DefaultDataRequestServiceTest {
 
     private HttpServer server;
     private final AtomicReference<String> lastRequest = new AtomicReference<>();
+    private final AtomicReference<com.sun.net.httpserver.Headers> lastHeaders = new AtomicReference<>();
     private volatile long delayMillis;
 
     @BeforeEach
@@ -50,6 +57,7 @@ class DefaultDataRequestServiceTest {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/", exchange -> {
             lastRequest.set(exchange.getRequestMethod() + " " + exchange.getRequestURI());
+            lastHeaders.set(exchange.getRequestHeaders());
             try {
                 Thread.sleep(delayMillis);
             } catch (InterruptedException e) {
@@ -59,6 +67,19 @@ class DefaultDataRequestServiceTest {
                 exchange.getResponseHeaders().add("Location", "http://127.0.0.1:" + server.getAddress().getPort() + "/target");
                 exchange.sendResponseHeaders(302, -1);
                 exchange.close();
+                return;
+            }
+            if (exchange.getRequestURI().getPath().equals("/error")) {
+                exchange.sendResponseHeaders(500, -1);
+                exchange.close();
+                return;
+            }
+            if (exchange.getRequestURI().getPath().equals("/large")) {
+                byte[] large = ("\"" + "x".repeat(4096) + "\"").getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, large.length);
+                try (OutputStream out = exchange.getResponseBody()) {
+                    out.write(large);
+                }
                 return;
             }
             byte[] body = "{\"name\":\"value\"}".getBytes(StandardCharsets.UTF_8);
@@ -123,6 +144,128 @@ class DefaultDataRequestServiceTest {
         delayMillis = 2_000;
 
         assertThrows(Exception.class, () -> service.retrieve(dataRequest(url("/data"), null)).block(Duration.ofSeconds(5)));
+    }
+
+    @Test
+    void nonGetRequestIsRejectedWithoutBeingSent() throws Exception {
+        DefaultDataRequestService service = new DefaultDataRequestService(allowingPrivateAddresses());
+        DataRequest request = dataRequest(url("/data"), null);
+        request.getRequest().setMethod(HttpMethod.DELETE);
+
+        ResourceException e = assertThrows(ResourceException.class, () -> service.retrieve(request));
+
+        assertEquals(HttpStatus.BAD_REQUEST, e.getStatus());
+        assertNull(lastRequest.get());
+    }
+
+    @Test
+    void requestWithBodyIsRejectedWithoutBeingSent() throws Exception {
+        DefaultDataRequestService service = new DefaultDataRequestService(allowingPrivateAddresses());
+        DataRequest request = dataRequest(url("/data"), null);
+        request.getRequest().setBody("{}");
+
+        ResourceException e = assertThrows(ResourceException.class, () -> service.retrieve(request));
+
+        assertEquals(HttpStatus.BAD_REQUEST, e.getStatus());
+        assertNull(lastRequest.get());
+    }
+
+    @Test
+    void missingMethodMeansGet() throws Exception {
+        DefaultDataRequestService service = new DefaultDataRequestService(allowingPrivateAddresses());
+        DataRequest request = dataRequest(url("/data"), null);
+        request.getRequest().setMethod(null);
+
+        service.retrieve(request).block(Duration.ofSeconds(5));
+
+        assertEquals("GET /data", lastRequest.get());
+    }
+
+    @Test
+    void onlyAllowedHeadersAreForwarded() throws Exception {
+        DefaultDataRequestService service = new DefaultDataRequestService(allowingPrivateAddresses());
+        DataRequest request = dataRequest(url("/data"), null);
+        request.getRequest().setHeaders(Map.of(
+                "accept", List.of("application/json"),
+                "Authorization", List.of("Bearer secret"),
+                "Cookie", List.of("SESSION=1")));
+
+        service.retrieve(request).block(Duration.ofSeconds(5));
+
+        assertEquals("application/json", lastHeaders.get().getFirst("Accept"));
+        assertNull(lastHeaders.get().getFirst("Authorization"));
+        assertNull(lastHeaders.get().getFirst("Cookie"));
+    }
+
+    @Test
+    void hostOutsideAllowlistIsRejectedWithoutBeingSent() throws Exception {
+        CatalogueLibProperties properties = allowingPrivateAddresses();
+        properties.getDataRequest().setAllowedHosts(Set.of("api.example.org"));
+        DefaultDataRequestService service = new DefaultDataRequestService(properties);
+
+        ResourceException e = assertThrows(ResourceException.class,
+                () -> service.retrieve(dataRequest(url("/data"), null)));
+
+        assertEquals(HttpStatus.BAD_REQUEST, e.getStatus());
+        assertNull(lastRequest.get());
+    }
+
+    @Test
+    void hostInAllowlistIsMatchedIgnoringCase() throws Exception {
+        CatalogueLibProperties properties = allowingPrivateAddresses();
+        properties.getDataRequest().setAllowedHosts(Set.of("127.0.0.1", "API.Example.org"));
+        DefaultDataRequestService service = new DefaultDataRequestService(properties);
+
+        service.retrieve(dataRequest(url("/data"), null)).block(Duration.ofSeconds(5));
+
+        assertEquals("GET /data", lastRequest.get());
+    }
+
+    @Test
+    void upstreamServerErrorBecomesBadGateway() throws Exception {
+        DefaultDataRequestService service = new DefaultDataRequestService(allowingPrivateAddresses());
+
+        ResourceException e = assertThrows(ResourceException.class,
+                () -> service.retrieve(dataRequest(url("/error"), null)).block(Duration.ofSeconds(5)));
+
+        assertEquals(HttpStatus.BAD_GATEWAY, e.getStatus());
+    }
+
+    @Test
+    void responseLargerThanTheLimitBecomesBadGateway() throws Exception {
+        CatalogueLibProperties properties = allowingPrivateAddresses();
+        properties.getDataRequest().setMaxResponseSize(DataSize.ofKilobytes(1));
+        DefaultDataRequestService service = new DefaultDataRequestService(properties);
+
+        ResourceException e = assertThrows(ResourceException.class,
+                () -> service.retrieve(dataRequest(url("/large"), null)).block(Duration.ofSeconds(5)));
+
+        assertEquals(HttpStatus.BAD_GATEWAY, e.getStatus());
+    }
+
+    @Test
+    void privateAddressReachedAfterThePreRequestCheckIsRefusedWith400WithoutBeingSent() throws Exception {
+        DefaultDataRequestService service =
+                new DefaultDataRequestService(new CatalogueLibProperties(), passingPreRequestCheck());
+
+        ResourceException e = assertThrows(ResourceException.class,
+                () -> service.retrieve(dataRequest(url("/data"), null)).block(Duration.ofSeconds(5)));
+
+        assertEquals(HttpStatus.BAD_REQUEST, e.getStatus());
+        assertNull(lastRequest.get());
+    }
+
+    /**
+     * A guard whose pre-request check passes, standing in for a host that resolved to a public address when
+     * checked and to a private one when connected to (DNS rebinding).
+     */
+    private static PublicAddressGuard passingPreRequestCheck() {
+        return new PublicAddressGuard(false) {
+            @Override
+            public void check(URI uri) {
+                // the connect-time check still applies
+            }
+        };
     }
 
     private CatalogueLibProperties allowingPrivateAddresses() {

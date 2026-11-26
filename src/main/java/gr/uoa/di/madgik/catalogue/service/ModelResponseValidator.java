@@ -35,6 +35,8 @@ import org.springframework.web.reactive.function.client.ClientResponse;
 import org.springframework.web.reactive.function.client.WebClient;
 import org.springframework.web.reactive.function.client.WebClientRequestException;
 import org.springframework.web.reactive.function.client.WebClientResponseException;
+import org.springframework.web.util.UriComponentsBuilder;
+import org.springframework.web.util.UriUtils;
 import reactor.core.publisher.Mono;
 import gr.uoa.di.madgik.catalogue.http.BlockedUrlException;
 import gr.uoa.di.madgik.catalogue.http.PublicAddressGuard;
@@ -48,7 +50,6 @@ import tools.jackson.core.type.TypeReference;
 import java.math.BigDecimal;
 import java.net.URI;
 import java.net.URISyntaxException;
-import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.LocalDate;
@@ -81,24 +82,34 @@ public class ModelResponseValidator implements ResourceValidator {
     public ModelResponseValidator(@Lazy ModelService modelService,
                                   CatalogueLibProperties properties,
                                   ObjectMapper objectMapper) {
+        this(modelService, properties, objectMapper,
+                new PublicAddressGuard(properties.getModel().getValidation().isAllowPrivateAddresses()));
+    }
+
+    ModelResponseValidator(ModelService modelService,
+                           CatalogueLibProperties properties,
+                           ObjectMapper objectMapper,
+                           PublicAddressGuard urlGuard) {
         this.modelService = modelService;
         this.properties = properties;
         this.objectMapper = objectMapper;
-        this.urlGuard = new PublicAddressGuard(properties.getModel().getValidation().isAllowPrivateAddresses());
-        // Redirects are followed only to URLs the guard allows.
+        this.urlGuard = urlGuard;
+        // Redirects are followed only to URLs the guard allows, and every connection, including redirect hops,
+        // is refused unless it goes to a public address.
         this.webClient = WebClient.builder()
                 .clientConnector(new ReactorClientHttpConnector(
-                        HttpClient.create()
+                        urlGuard.applyTo(HttpClient.create()
                                 .followRedirect((request, response) -> isAllowedRedirect(request, response))
                                 .responseTimeout(Duration.ofSeconds(10))
-                                .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 10000)
+                                .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 10000))
                 ))
                 .build();
-        // Vocabulary hosts come from the model or catalogue-lib.model.validation.base-url, not from submitted values.
+        // Vocabulary hosts come from the model or catalogue-lib.model.validation.base-url, not from submitted values,
+        // and may be private. Redirects are followed within the same origin, or to URLs the guard allows.
         this.vocabularyClient = WebClient.builder()
                 .clientConnector(new ReactorClientHttpConnector(
                         HttpClient.create()
-                                .followRedirect(true)
+                                .followRedirect((request, response) -> isAllowedVocabularyRedirect(request, response))
                                 .responseTimeout(Duration.ofSeconds(10))
                                 .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 10000)
                 ))
@@ -106,16 +117,44 @@ public class ModelResponseValidator implements ResourceValidator {
     }
 
     private boolean isAllowedRedirect(HttpClientRequest request, HttpClientResponse response) {
+        URI target = redirectTarget(request, response);
+        return target != null && urlGuard.allows(target);
+    }
+
+    private boolean isAllowedVocabularyRedirect(HttpClientRequest request, HttpClientResponse response) {
+        URI target = redirectTarget(request, response);
+        return target != null
+                && (isSameOrigin(URI.create(request.resourceUrl()), target) || urlGuard.allows(target));
+    }
+
+    /**
+     * Returns the absolute URL a redirect response points to, or {@code null} if the response is not a redirect
+     * or its location is malformed.
+     */
+    private static URI redirectTarget(HttpClientRequest request, HttpClientResponse response) {
         int status = response.status().code();
         String location = response.responseHeaders().get(HttpHeaders.LOCATION);
         if (status < 300 || status >= 400 || location == null) {
-            return false;
+            return null;
         }
         try {
-            return urlGuard.allows(URI.create(request.resourceUrl()).resolve(location));
+            return URI.create(request.resourceUrl()).resolve(location);
         } catch (IllegalArgumentException e) {
-            return false;
+            return null;
         }
+    }
+
+    static boolean isSameOrigin(URI a, URI b) {
+        return a.getScheme() != null && a.getScheme().equalsIgnoreCase(b.getScheme())
+                && a.getHost() != null && a.getHost().equalsIgnoreCase(b.getHost())
+                && effectivePort(a) == effectivePort(b);
+    }
+
+    private static int effectivePort(URI uri) {
+        if (uri.getPort() != -1) {
+            return uri.getPort();
+        }
+        return "https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80;
     }
 
     // Email regex pattern (RFC 5322 simplified)
@@ -701,9 +740,7 @@ public class ModelResponseValidator implements ResourceValidator {
             try {
                 urlGuard.check(uri);
             } catch (BlockedUrlException e) {
-                String fieldName = (field != null) ? field.getName() : "unknown";
-                throw new ValidationException(String.format("Field [%s]: the URL you provided '%s' is not allowed. %s",
-                        fieldName, url, e.getMessage()));
+                throw urlNotAllowed(field, url, e);
             }
 
             ClientResponse response = webClient.head()
@@ -733,10 +770,21 @@ public class ModelResponseValidator implements ResourceValidator {
         } catch (ValidationException e) {
             throw e;
         } catch (WebClientRequestException e) {
+            for (Throwable cause = e; cause != null; cause = cause.getCause()) {
+                if (cause instanceof BlockedUrlException blocked) {
+                    throw urlNotAllowed(field, url, blocked);
+                }
+            }
             throw new ValidationException("Failed to validate URL: " + url);
         } catch (URISyntaxException e) {
             throw new ValidationException("Failed to parse URI: " + url);
         }
+    }
+
+    private static ValidationException urlNotAllowed(UiField field, String url, BlockedUrlException e) {
+        String fieldName = (field != null) ? field.getName() : "unknown";
+        return new ValidationException(String.format("Field [%s]: the URL you provided '%s' is not allowed. %s",
+                fieldName, url, e.getMessage()));
     }
 
     private void validateVocabulary(Object value, UiField field, Deque<String> path, Object obj) {
@@ -770,43 +818,12 @@ public class ModelResponseValidator implements ResourceValidator {
                 return;
             }
 
-            URI vocabularyUrl = vocabProps.getUrl();
-            List<UrlParameter> urlParams = vocabProps.getUrlParams();
-            if (urlParams != null && !urlParams.isEmpty()) {
-                String placeholder = urlParams.getFirst().getPlaceholder(); //FIXME: getFirst is wrong
-                if (vocabularyUrl.toString().contains(placeholder) && dependedOn != null) {
-                    String updatedVocabularyUrl = vocabularyUrl.toString().replace(placeholder, dependedOn);
-                    vocabularyUrl = URI.create(updatedVocabularyUrl);
-                }
-            }
-
+            URI uriToCall = vocabularyLookupUri(vocabProps, stringValue, dependedOn, path);
             try {
-                ClientResponse response;
-                URI uriToCall;
-
-                if (vocabularyUrl.isAbsolute()) {
-                    String decodedValue = URLDecoder.decode(stringValue, StandardCharsets.UTF_8);
-                    uriToCall = URI.create(appendPathSegment(vocabularyUrl.toString(), decodedValue));
-                    response = vocabularyClient.get()
-                            .uri(uriToCall)
-                            .exchangeToMono(Mono::just)
-                            .block();
-                } else {
-                    String vocabPath = vocabularyUrl.toString();
-                    String baseUrl = properties.getModel().getValidation().getBaseUrl();
-                    if (!baseUrl.endsWith("/") && !vocabPath.startsWith("/")) {
-                        vocabPath = "/" + vocabPath;
-                    }
-                    String resolvedPath = appendPathSegment(vocabPath, stringValue);
-                    String decodedValue = URLDecoder.decode(resolvedPath, StandardCharsets.UTF_8);
-                    response = vocabularyClient.mutate()
-                            .baseUrl(baseUrl)
-                            .build()
-                            .get()
-                            .uri(decodedValue)
-                            .exchangeToMono(Mono::just)
-                            .block();
-                }
+                ClientResponse response = vocabularyClient.get()
+                        .uri(uriToCall)
+                        .exchangeToMono(Mono::just)
+                        .block();
 
                 if (response == null) {
                     throw new ValidationException(
@@ -835,25 +852,41 @@ public class ModelResponseValidator implements ResourceValidator {
     }
 
     /**
-     * Appends {@code "/" + value} to the <em>path</em> portion of {@code url}, before any query
-     * string or fragment, so a vocabulary {@code url} that carries query parameters (e.g.
-     * {@code /api/interoperabilityRecord/list?federation=true}) still yields a well-formed
-     * "resolve one value" URL. Naive concatenation would push the value into the query string
-     * ({@code .../list?federation=true/21.T15999/EnMoNU00}) and break the downstream endpoint.
-     * The value keeps any literal {@code '/'} it contains (PIDs are {@code prefix/suffix}), matching
-     * the previous behaviour for query-less URLs.
+     * Builds the URL that resolves {@code value} in the field's vocabulary: the vocabulary URL (resolved against
+     * {@code catalogue-lib.model.validation.base-url} when relative) with {@code value} appended to its path, before
+     * any query string. The value is split on {@code '/'} and each part is percent-encoded as a path segment, so
+     * PIDs keep their {@code prefix/suffix} shape while characters such as {@code ?}, {@code #} and {@code %} stay
+     * inside the path. A {@code dependedOn} value replaces the first url parameter placeholder, fully encoded.
+     *
+     * @throws ValidationException if the value contains a {@code .} or {@code ..} segment
      */
-    private static String appendPathSegment(String url, String value) {
-        int cut = url.length();
-        int queryIdx = url.indexOf('?');
-        int fragmentIdx = url.indexOf('#');
-        if (queryIdx >= 0) {
-            cut = Math.min(cut, queryIdx);
+    URI vocabularyLookupUri(VocabularyProperties vocabulary, String value, String dependedOn, Deque<String> path) {
+        String vocabularyUrl = vocabulary.getUrl().toString();
+        List<UrlParameter> urlParams = vocabulary.getUrlParams();
+        if (urlParams != null && !urlParams.isEmpty() && dependedOn != null) {
+            String placeholder = urlParams.getFirst().getPlaceholder(); //FIXME: getFirst is wrong
+            if (placeholder != null && vocabularyUrl.contains(placeholder)) {
+                vocabularyUrl = vocabularyUrl.replace(placeholder, UriUtils.encode(dependedOn, StandardCharsets.UTF_8));
+            }
         }
-        if (fragmentIdx >= 0) {
-            cut = Math.min(cut, fragmentIdx);
+        if (!URI.create(vocabularyUrl).isAbsolute()) {
+            String baseUrl = properties.getModel().getValidation().getBaseUrl();
+            if (!baseUrl.endsWith("/") && !vocabularyUrl.startsWith("/")) {
+                vocabularyUrl = "/" + vocabularyUrl;
+            }
+            vocabularyUrl = baseUrl + vocabularyUrl;
         }
-        return url.substring(0, cut) + "/" + value + url.substring(cut);
+
+        UriComponentsBuilder builder = UriComponentsBuilder.fromUri(URI.create(vocabularyUrl));
+        for (String segment : value.split("/")) {
+            if (segment.equals(".") || segment.equals("..")) {
+                throw new ValidationException(String.format(
+                        "Field '%s' is invalid. Vocabulary value '%s' may not contain '.' or '..' segments",
+                        prettyPrintPath(path), value));
+            }
+            builder.pathSegment(UriUtils.encodePathSegment(segment, StandardCharsets.UTF_8));
+        }
+        return builder.build(true).toUri();
     }
 
     public static boolean isValidUrl(String value) {

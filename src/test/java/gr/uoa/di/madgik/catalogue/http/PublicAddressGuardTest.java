@@ -40,9 +40,40 @@ class PublicAddressGuardTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"8.8.8.8", "1.1.1.1", "2001:4860:4860::8888"})
+    @ValueSource(strings = {
+            "::127.0.0.1",                          // IPv4-compatible
+            "64:ff9b::7f00:1",                      // NAT64 well-known prefix -> 127.0.0.1
+            "64:ff9b::a00:1",                       // NAT64 -> 10.0.0.1
+            "64:ff9b:1::a9fe:a9fe",                 // NAT64 local-use prefix -> 169.254.169.254
+            "::ffff:0:7f00:1",                      // SIIT
+            "2002:7f00:1::",                        // 6to4 -> 127.0.0.1
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2", // Teredo
+            "2001:db8::1",                          // documentation
+            "100::1",                               // discard-only
+            "fec0::1",                              // deprecated site-local
+            "192.88.99.1"                           // 6to4 relay anycast
+    })
+    void transitionAndReservedAddressesAreRefused(String address) throws Exception {
+        assertFalse(PublicAddressGuard.isPublic(InetAddress.getByName(address)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"8.8.8.8", "1.1.1.1", "2001:4860:4860::8888", "2a00:1450:4001:80b::200e"})
     void publicAddressesAreAllowed(String address) throws Exception {
         assertTrue(PublicAddressGuard.isPublic(InetAddress.getByName(address)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"http://0177.0.0.1/", "http://2130706433/", "http://0x7f000001/", "http://017700000001/",
+            "http://127.000.000.001/", "http://8.8.010.8/"})
+    void nonCanonicalNumericHostsAreBlocked(String url) {
+        BlockedUrlException e = assertThrows(BlockedUrlException.class, () -> guard.check(URI.create(url)));
+        assertTrue(e.getMessage().startsWith("Numeric hosts"), e.getMessage());
+    }
+
+    @Test
+    void ipv4MappedLiteralIsBlocked() {
+        assertThrows(BlockedUrlException.class, () -> guard.check(URI.create("http://[::ffff:127.0.0.1]/")));
     }
 
     @ParameterizedTest

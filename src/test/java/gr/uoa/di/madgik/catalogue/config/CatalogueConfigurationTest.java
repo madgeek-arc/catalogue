@@ -140,16 +140,21 @@ class CatalogueConfigurationTest {
         webContextRunner.run(context -> {
             assertThat(context).hasNotFailed();
             assertThat(context).hasSingleBean(FormsController.class);
-            assertThat(context).hasSingleBean(DataRequestController.class);
             assertThat(context).hasSingleBean(GenericExceptionController.class);
         });
+    }
+
+    @Test
+    void dataRequestEndpointIsOffUnlessEnabled() {
+        webContextRunner.run(context -> assertThat(context).doesNotHaveBean(DataRequestController.class));
+        webContextRunner.withPropertyValues("catalogue-lib.web.data-request.enabled=true")
+                .run(context -> assertThat(context).hasSingleBean(DataRequestController.class));
     }
 
     @Test
     void webBeansCanBeDisabled() {
         webContextRunner.withPropertyValues(
                 "catalogue-lib.web.forms.enabled=false",
-                "catalogue-lib.web.data-request.enabled=false",
                 "catalogue-lib.web.error-handler.enabled=false"
         ).run(context -> {
             assertThat(context).doesNotHaveBean(FormsController.class);

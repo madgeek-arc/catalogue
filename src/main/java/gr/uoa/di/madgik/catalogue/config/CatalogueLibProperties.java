@@ -24,6 +24,8 @@ import jakarta.validation.Payload;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Positive;
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.http.HttpHeaders;
+import org.springframework.util.unit.DataSize;
 import org.springframework.validation.annotation.Validated;
 
 import java.lang.annotation.Documented;
@@ -32,6 +34,9 @@ import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
 import java.time.Duration;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
 
 @ConfigurationProperties(prefix = "catalogue-lib")
 @Validated
@@ -85,9 +90,10 @@ public class CatalogueLibProperties {
         private Toggle forms = new Toggle();
 
         /**
-         * Generic data request endpoint ({@code POST /request/default}).
+         * Generic data request endpoint ({@code POST /request/default}). Disabled by default: when enabled, the
+         * host is responsible for restricting who may call it.
          */
-        private Toggle dataRequest = new Toggle();
+        private Toggle dataRequest = new Toggle(false);
 
         /**
          * Exception advice that renders errors as {@code ProblemDetail}.
@@ -124,7 +130,15 @@ public class CatalogueLibProperties {
         /**
          * Whether the bean is registered.
          */
-        private boolean enabled = true;
+        private boolean enabled;
+
+        public Toggle() {
+            this(true);
+        }
+
+        public Toggle(boolean enabled) {
+            this.enabled = enabled;
+        }
 
         public boolean isEnabled() {
             return enabled;
@@ -151,6 +165,46 @@ public class CatalogueLibProperties {
          * Timeout for receiving the response of the requested URL.
          */
         private Duration responseTimeout = Duration.ofSeconds(30);
+
+        /**
+         * Hosts that requests may target, matched case-insensitively against the URL host. When empty, any host
+         * with a public address is allowed.
+         */
+        private Set<String> allowedHosts = new LinkedHashSet<>();
+
+        /**
+         * Request headers forwarded to the requested URL, matched case-insensitively. Other headers are dropped.
+         */
+        private Set<String> allowedHeaders = new LinkedHashSet<>(List.of(HttpHeaders.ACCEPT, HttpHeaders.ACCEPT_LANGUAGE));
+
+        /**
+         * Maximum size of a response body; larger responses fail with 502 Bad Gateway.
+         */
+        private DataSize maxResponseSize = DataSize.ofKilobytes(256);
+
+        public Set<String> getAllowedHosts() {
+            return allowedHosts;
+        }
+
+        public void setAllowedHosts(Set<String> allowedHosts) {
+            this.allowedHosts = allowedHosts;
+        }
+
+        public Set<String> getAllowedHeaders() {
+            return allowedHeaders;
+        }
+
+        public void setAllowedHeaders(Set<String> allowedHeaders) {
+            this.allowedHeaders = allowedHeaders;
+        }
+
+        public DataSize getMaxResponseSize() {
+            return maxResponseSize;
+        }
+
+        public void setMaxResponseSize(DataSize maxResponseSize) {
+            this.maxResponseSize = maxResponseSize;
+        }
 
         public boolean isAllowPrivateAddresses() {
             return allowPrivateAddresses;

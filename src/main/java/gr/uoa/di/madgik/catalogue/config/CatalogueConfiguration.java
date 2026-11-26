@@ -59,9 +59,9 @@ import java.util.concurrent.ThreadPoolExecutor;
  * REST endpoints and exception advice.
  *
  * <p>Every bean except the resource type sync executor backs off when the host application defines
- * a bean of the same type. The web beans can also be switched off individually with
- * {@code catalogue-lib.web.forms.enabled}, {@code catalogue-lib.web.data-request.enabled} and
- * {@code catalogue-lib.web.error-handler.enabled}.
+ * a bean of the same type. The web beans can also be switched individually with
+ * {@code catalogue-lib.web.forms.enabled}, {@code catalogue-lib.web.data-request.enabled} (off by
+ * default) and {@code catalogue-lib.web.error-handler.enabled}.
  */
 // Runs after the task execution auto-configuration so that the host still gets its default
 // application task executor, which is only created while no other Executor bean exists.
@@ -177,7 +177,7 @@ public class CatalogueConfiguration {
 
         @Bean
         @ConditionalOnMissingBean(DataRequestController.class)
-        @ConditionalOnProperty(prefix = "catalogue-lib.web.data-request", name = "enabled", matchIfMissing = true)
+        @ConditionalOnProperty(prefix = "catalogue-lib.web.data-request", name = "enabled", havingValue = "true")
         DataRequestController dataRequestController(DataRequestService dataRequestService) {
             return new DataRequestController(dataRequestService);
         }

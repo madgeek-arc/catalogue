@@ -17,8 +17,8 @@
 package gr.uoa.di.madgik.catalogue.http;
 
 /**
- * Thrown when a URL is not allowed to be fetched: unsupported scheme, unresolvable host, or a host that
- * resolves to a non-public address.
+ * Thrown when a URL is not allowed to be fetched: unsupported scheme, unresolvable host, a host that
+ * resolves to a non-public address, or a host outside a configured allowlist.
  */
 public class BlockedUrlException extends IllegalArgumentException {
 

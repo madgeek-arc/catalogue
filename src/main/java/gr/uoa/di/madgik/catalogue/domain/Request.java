@@ -22,11 +22,23 @@ import java.net.URL;
 import java.util.List;
 import java.util.Map;
 
+/**
+ * HTTP request descriptor of a {@link DataRequest}.
+ */
 public class Request {
 
+    /**
+     * Only {@code GET} is performed; {@code null} means {@code GET}.
+     */
     HttpMethod method;
     URL url;
+    /**
+     * Headers sent with the request; headers outside {@code catalogue-lib.data-request.allowed-headers} are dropped.
+     */
     Map<String, List<String>> headers;
+    /**
+     * Must be empty: requests with a body are rejected.
+     */
     String body;
 
     public Request() {

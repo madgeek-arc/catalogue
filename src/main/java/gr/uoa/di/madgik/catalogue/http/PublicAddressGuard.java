@@ -16,22 +16,36 @@
 
 package gr.uoa.di.madgik.catalogue.http;
 
+import reactor.netty.http.client.HttpClient;
+
 import java.net.Inet4Address;
 import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.URI;
 import java.net.UnknownHostException;
+import java.util.regex.Pattern;
 
 /**
  * Decides whether a URL taken from a request may be fetched by the server: only {@code http} and
  * {@code https} URLs whose host resolves exclusively to public addresses. Loopback, wildcard, private,
- * link-local (including cloud metadata endpoints), carrier-grade NAT, multicast and IPv6 unique-local
- * addresses are refused.
+ * link-local (including cloud metadata endpoints), carrier-grade NAT, multicast, IPv6 unique-local and
+ * IPv6 transition addresses that embed an IPv4 address are refused, as are numeric hosts written in any
+ * form other than a canonical dotted quad.
  *
- * <p>The host is resolved again by the HTTP client when the request is made, so a DNS answer that changes in
- * between (DNS rebinding) is not covered.
+ * <p>{@link #check(URI)} runs before a request is sent and gives an early, descriptive refusal. The HTTP
+ * client resolves the host again when it connects, so {@link #applyTo(HttpClient)} must also be used on
+ * the client: it checks the addresses actually being connected to, which covers DNS rebinding and every
+ * redirect hop. Neither check applies when requests go through an HTTP proxy, since the proxy resolves
+ * the target.
  */
 public class PublicAddressGuard {
+
+    /** A host made only of numeric labels (decimal, octal or hex), which resolvers may parse differently. */
+    private static final Pattern NUMERIC_HOST =
+            Pattern.compile("^(0x[0-9a-f]*|[0-9]+)(\\.(0x[0-9a-f]*|[0-9]+))*\\.?$", Pattern.CASE_INSENSITIVE);
+
+    private static final Pattern CANONICAL_IPV4 =
+            Pattern.compile("^(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}$");
 
     private final boolean allowPrivateAddresses;
 
@@ -56,6 +70,9 @@ public class PublicAddressGuard {
         }
         if (allowPrivateAddresses) {
             return;
+        }
+        if (NUMERIC_HOST.matcher(host).matches() && !CANONICAL_IPV4.matcher(host).matches()) {
+            throw new BlockedUrlException("Numeric hosts must be written as a dotted-decimal IPv4 address: " + uri);
         }
         InetAddress[] addresses;
         try {
@@ -82,6 +99,15 @@ public class PublicAddressGuard {
         }
     }
 
+    /**
+     * Returns the client configured to refuse connections to non-public addresses, failing them with a
+     * {@link BlockedUrlException} (wrapped by the caller's HTTP stack), or the client unchanged when private
+     * addresses are allowed.
+     */
+    public HttpClient applyTo(HttpClient client) {
+        return allowPrivateAddresses ? client : client.resolvedAddressesSelector(PublicAddressSelector.INSTANCE);
+    }
+
     static boolean isPublic(InetAddress address) {
         if (address.isAnyLocalAddress() || address.isLoopbackAddress() || address.isLinkLocalAddress()
                 || address.isSiteLocalAddress() || address.isMulticastAddress()) {
@@ -91,17 +117,29 @@ public class PublicAddressGuard {
         if (address instanceof Inet4Address) {
             int first = bytes[0] & 0xff;
             int second = bytes[1] & 0xff;
-            // 0.0.0.0/8, 100.64.0.0/10 (carrier-grade NAT), 192.0.0.0/24, 198.18.0.0/15, 240.0.0.0/4
+            int third = bytes[2] & 0xff;
+            // 0.0.0.0/8, 100.64.0.0/10 (carrier-grade NAT), 192.0.0.0/24, 192.88.99.0/24 (6to4 relay),
+            // 198.18.0.0/15, 240.0.0.0/4
             return first != 0
                     && !(first == 100 && second >= 64 && second <= 127)
-                    && !(first == 192 && second == 0 && (bytes[2] & 0xff) == 0)
+                    && !(first == 192 && second == 0 && third == 0)
+                    && !(first == 192 && second == 88 && third == 99)
                     && !(first == 198 && (second == 18 || second == 19))
                     && first < 240;
         }
         if (address instanceof Inet6Address) {
-            // fc00::/7 unique-local
-            return (bytes[0] & 0xfe) != 0xfc;
+            int first = bytes[0] & 0xff;
+            int second = bytes[1] & 0xff;
+            int third = bytes[2] & 0xff;
+            int fourth = bytes[3] & 0xff;
+            // Only 2000::/3 global unicast, which leaves out IPv4-compatible, NAT64 and SIIT addresses,
+            // minus 2001::/32 (Teredo), 2001:db8::/32 (documentation) and 2002::/16 (6to4).
+            boolean globalUnicast = (first & 0xe0) == 0x20;
+            boolean teredo = first == 0x20 && second == 0x01 && third == 0 && fourth == 0;
+            boolean documentation = first == 0x20 && second == 0x01 && third == 0x0d && fourth == 0xb8;
+            boolean sixToFour = first == 0x20 && second == 0x02;
+            return globalUnicast && !teredo && !documentation && !sixToFour;
         }
-        return true;
+        return false;
     }
 }

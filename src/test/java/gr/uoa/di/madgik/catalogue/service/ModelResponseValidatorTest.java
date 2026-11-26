@@ -23,6 +23,8 @@ import gr.uoa.di.madgik.catalogue.dto.IdLabel;
 import gr.uoa.di.madgik.catalogue.exception.ValidationException;
 import gr.uoa.di.madgik.catalogue.domain.*;
 import gr.uoa.di.madgik.catalogue.domain.types.*;
+import gr.uoa.di.madgik.catalogue.http.PublicAddressGuard;
+import com.sun.net.httpserver.HttpServer;
 import gr.uoa.di.madgik.registry.domain.Paging;
 import gr.uoa.di.madgik.registry.domain.FacetFilter;
 import org.junit.jupiter.api.BeforeEach;
@@ -37,9 +39,11 @@ import org.springframework.web.reactive.function.client.ClientResponse;
 import org.springframework.web.reactive.function.client.WebClient;
 
 import java.io.InputStream;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -76,16 +80,10 @@ class ModelResponseValidatorTest {
         validator = new ModelResponseValidator(modelService, properties, objectMapper);
 
         // Mock WebClient to return HTTP 200 for every request, avoiding real network calls.
-        // The validator uses two call chains depending on whether the vocabulary URL is absolute:
-        //   1. webClient.mutate().baseUrl(...).build().get().uri(String)...  (relative vocab URLs)
-        //   2. webClient.get().uri(URI)...                                  (absolute vocab / strict URL validation)
         ClientResponse mockResponse = mock(ClientResponse.class);
         lenient().when(mockResponse.statusCode()).thenReturn(HttpStatus.OK);
 
         WebClient mockWebClient = mock(WebClient.class, RETURNS_DEEP_STUBS);
-        lenient().when(mockWebClient.mutate().baseUrl(anyString()).build()
-                        .get().uri(anyString()).exchangeToMono(any()).block())
-                .thenReturn(mockResponse);
         lenient().when(mockWebClient.get().uri(any(URI.class)).exchangeToMono(any()).block())
                 .thenReturn(mockResponse);
         lenient().when(mockWebClient.head().uri(any(URI.class)).exchangeToMono(any()).block())
@@ -504,6 +502,81 @@ class ModelResponseValidatorTest {
     }
 
     @Nested
+    class VocabularyLookupUri {
+
+        private final java.util.ArrayDeque<String> path = new java.util.ArrayDeque<>(List.of("field"));
+
+        private VocabularyProperties vocabulary(String url) {
+            VocabularyProperties vocabulary = new VocabularyProperties();
+            vocabulary.setUrl(URI.create(url));
+            return vocabulary;
+        }
+
+        @Test
+        void relativeVocabularyUrlIsResolvedAgainstTheBaseUrl() {
+            URI uri = validator.vocabularyLookupUri(vocabulary("vocabularies/domains"), "physics", null, path);
+
+            assertEquals("http://localhost:8080/vocabularies/domains/physics", uri.toString());
+        }
+
+        @Test
+        void pidKeepsItsSlash() {
+            URI uri = validator.vocabularyLookupUri(vocabulary("https://vocab.example.org/pids"), "21.T15999/EnMoNU00", null, path);
+
+            assertEquals("https://vocab.example.org/pids/21.T15999/EnMoNU00", uri.toString());
+        }
+
+        @Test
+        void valueIsAppendedBeforeTheVocabularyQueryString() {
+            URI uri = validator.vocabularyLookupUri(vocabulary("/api/records/list?federation=true"), "abc", null, path);
+
+            assertEquals("http://localhost:8080/api/records/list/abc?federation=true", uri.toString());
+        }
+
+        @Test
+        void reservedCharactersOfTheValueStayInThePath() {
+            URI uri = validator.vocabularyLookupUri(vocabulary("/vocabularies"), "a?admin=true#x %41", null, path);
+
+            assertEquals("/vocabularies/a%3Fadmin=true%23x%20%2541", uri.getRawPath());
+            assertNull(uri.getRawQuery());
+            assertNull(uri.getRawFragment());
+        }
+
+        @Test
+        void dotSegmentsAreRejected() {
+            assertThrows(ValidationException.class,
+                    () -> validator.vocabularyLookupUri(vocabulary("/vocabularies/domains"), "../../admin", null, path));
+            assertThrows(ValidationException.class,
+                    () -> validator.vocabularyLookupUri(vocabulary("/vocabularies/domains"), "a/./b", null, path));
+        }
+
+        @Test
+        void dependedOnValueIsEncodedIntoThePlaceholder() {
+            VocabularyProperties vocabulary = vocabulary("/vocabularies/subdomains?parent=PARENT");
+            UrlParameter parameter = new UrlParameter();
+            parameter.setPlaceholder("PARENT");
+            vocabulary.setUrlParams(List.of(parameter));
+
+            URI uri = validator.vocabularyLookupUri(vocabulary, "optics", "physics&admin=true/x", path);
+
+            assertEquals("/vocabularies/subdomains/optics", uri.getRawPath());
+            assertEquals("parent=physics%26admin%3Dtrue%2Fx", uri.getRawQuery());
+        }
+    }
+
+    @Nested
+    class SameOrigin {
+
+        @Test
+        void comparesSchemeHostAndEffectivePort() {
+            assertTrue(ModelResponseValidator.isSameOrigin(URI.create("https://Vocab.example.org/a"), URI.create("https://vocab.example.org:443/b")));
+            assertFalse(ModelResponseValidator.isSameOrigin(URI.create("https://vocab.example.org/a"), URI.create("http://vocab.example.org/a")));
+            assertFalse(ModelResponseValidator.isSameOrigin(URI.create("http://localhost:8080/a"), URI.create("http://localhost:9090/a")));
+            assertFalse(ModelResponseValidator.isSameOrigin(URI.create("https://vocab.example.org/a"), URI.create("https://169.254.169.254/a")));
+        }
+    }
+
+    @Nested
     class UrlAddressGuard {
 
         @Test
@@ -518,6 +591,42 @@ class ModelResponseValidatorTest {
                     "http://[::1]/", "http://10.0.0.1/")) {
                 ValidationException e = assertThrows(ValidationException.class, () -> guarded.validateUrl(field, url));
                 assertTrue(e.getMessage().contains("not allowed"), e.getMessage());
+            }
+        }
+
+        @Test
+        void privateAddressReachedAfterThePreRequestCheckIsRejectedWithoutBeingFetched() throws Exception {
+            AtomicInteger requests = new AtomicInteger();
+            HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.createContext("/", exchange -> {
+                requests.incrementAndGet();
+                exchange.sendResponseHeaders(200, -1);
+                exchange.close();
+            });
+            server.start();
+            try {
+                CatalogueLibProperties properties = new CatalogueLibProperties();
+                properties.getModel().getValidation().setBaseUrl("http://localhost:8080");
+                // The pre-request check passes, as it would for a host that resolved to a public address when
+                // checked and to a private one when connected to (DNS rebinding).
+                PublicAddressGuard passingPreRequestCheck = new PublicAddressGuard(false) {
+                    @Override
+                    public void check(URI uri) {
+                        // the connect-time check still applies
+                    }
+                };
+                ModelResponseValidator guarded =
+                        new ModelResponseValidator(modelService, properties, objectMapper, passingPreRequestCheck);
+                UiField field = new UiField();
+                field.setName("webpage");
+
+                ValidationException e = assertThrows(ValidationException.class, () -> guarded.validateUrl(field,
+                        "http://127.0.0.1:" + server.getAddress().getPort() + "/"));
+
+                assertTrue(e.getMessage().contains("not allowed"), e.getMessage());
+                assertEquals(0, requests.get());
+            } finally {
+                server.stop(0);
             }
         }
 
