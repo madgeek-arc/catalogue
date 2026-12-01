@@ -158,7 +158,11 @@ public class GenericExceptionController {
     protected ResponseEntity<ProblemDetail> handleValidation(HttpServletRequest req, ValidationException ex) {
         logger.info(ex.getMessage());
         logger.debug(ex.getMessage(), ex);
-        return buildErrorResponse(req, HttpStatus.BAD_REQUEST, ex);
+        ResponseEntity<ProblemDetail> response = buildErrorResponse(req, HttpStatus.BAD_REQUEST, ex);
+        if (!ex.getInvalidUrls().isEmpty() && response.getBody() != null) {
+            response.getBody().setProperty("invalidUrls", ex.getInvalidUrls());
+        }
+        return response;
     }
 
     @ExceptionHandler(value = UnsupportedOperationException.class, produces = MediaType.APPLICATION_JSON_VALUE)

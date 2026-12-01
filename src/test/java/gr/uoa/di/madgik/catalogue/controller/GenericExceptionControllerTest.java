@@ -16,6 +16,7 @@
 
 package gr.uoa.di.madgik.catalogue.controller;
 
+import gr.uoa.di.madgik.catalogue.exception.ValidationException;
 import io.micrometer.tracing.Tracer;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -34,6 +35,7 @@ import tools.jackson.databind.DatabindException;
 import java.io.EOFException;
 import java.io.IOException;
 import java.net.SocketException;
+import java.util.List;
 
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
@@ -94,8 +96,42 @@ class GenericExceptionControllerTest {
                 .andExpect(jsonPath("$.detail").value("Internal Server Error"));
     }
 
+    @Test
+    void invalidUrlsOfAValidationErrorAreListed() throws Exception {
+        mvc.perform(get("/invalid-urls").accept(MediaType.APPLICATION_JSON))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.detail").value("2 URLs failed validation"))
+                .andExpect(jsonPath("$.invalidUrls[0].field").value("webpage"))
+                .andExpect(jsonPath("$.invalidUrls[0].url").value("https://example.org/missing"))
+                .andExpect(jsonPath("$.invalidUrls[0].reason").value("status"))
+                .andExpect(jsonPath("$.invalidUrls[0].status").value(404))
+                .andExpect(jsonPath("$.invalidUrls[1].reason").value("not-allowed"))
+                .andExpect(jsonPath("$.invalidUrls[1].status").doesNotExist());
+    }
+
+    @Test
+    void aValidationErrorWithoutUrlsHasNoInvalidUrls() throws Exception {
+        mvc.perform(get("/invalid-field").accept(MediaType.APPLICATION_JSON))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.invalidUrls").doesNotExist());
+    }
+
     @RestController
     static class FailingController {
+
+        @GetMapping("/invalid-urls")
+        Object invalidUrls() {
+            throw new ValidationException("2 URLs failed validation", List.of(
+                    new ValidationException.InvalidUrl("webpage", "https://example.org/missing",
+                            ValidationException.Reason.STATUS, 404),
+                    new ValidationException.InvalidUrl("logo", "http://169.254.169.254/",
+                            ValidationException.Reason.NOT_ALLOWED, null)));
+        }
+
+        @GetMapping("/invalid-field")
+        Object invalidField() {
+            throw new ValidationException("Field 'name' is invalid.");
+        }
 
         @GetMapping("/disconnected-while-writing")
         Object disconnectedWhileWriting() {

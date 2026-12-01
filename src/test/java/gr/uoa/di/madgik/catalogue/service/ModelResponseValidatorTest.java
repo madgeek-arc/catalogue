@@ -25,6 +25,24 @@ import gr.uoa.di.madgik.catalogue.domain.*;
 import gr.uoa.di.madgik.catalogue.domain.types.*;
 import gr.uoa.di.madgik.catalogue.http.PublicAddressGuard;
 import com.sun.net.httpserver.HttpServer;
+import io.netty.handler.codec.dns.DefaultDnsQuestion;
+import io.netty.handler.codec.dns.DnsRecordType;
+import io.netty.resolver.dns.DnsNameResolverTimeoutException;
+import java.net.ConnectException;
+import java.net.UnknownHostException;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
+import org.springframework.web.reactive.function.client.WebClientRequestException;
+import com.sun.net.httpserver.HttpHandler;
+import gr.uoa.di.madgik.catalogue.http.BlockedUrlException;
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.time.Duration;
+import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
+import java.util.function.Consumer;
 import gr.uoa.di.madgik.registry.domain.Paging;
 import gr.uoa.di.madgik.registry.domain.FacetFilter;
 import org.junit.jupiter.api.BeforeEach;
@@ -35,8 +53,8 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.http.HttpStatus;
 import org.springframework.test.util.ReflectionTestUtils;
-import org.springframework.web.reactive.function.client.ClientResponse;
 import org.springframework.web.reactive.function.client.WebClient;
+import reactor.core.publisher.Mono;
 
 import java.io.InputStream;
 import java.net.InetSocketAddress;
@@ -80,14 +98,11 @@ class ModelResponseValidatorTest {
         validator = new ModelResponseValidator(modelService, properties, objectMapper);
 
         // Mock WebClient to return HTTP 200 for every request, avoiding real network calls.
-        ClientResponse mockResponse = mock(ClientResponse.class);
-        lenient().when(mockResponse.statusCode()).thenReturn(HttpStatus.OK);
-
         WebClient mockWebClient = mock(WebClient.class, RETURNS_DEEP_STUBS);
-        lenient().when(mockWebClient.get().uri(any(URI.class)).exchangeToMono(any()).block())
-                .thenReturn(mockResponse);
-        lenient().when(mockWebClient.head().uri(any(URI.class)).exchangeToMono(any()).block())
-                .thenReturn(mockResponse);
+        WebClient.RequestHeadersSpec<?> getSpec = mockWebClient.get().uri(any(URI.class));
+        WebClient.RequestHeadersSpec<?> headSpec = mockWebClient.head().uri(any(URI.class));
+        lenient().doReturn(Mono.just(HttpStatus.OK)).when(getSpec).exchangeToMono(any());
+        lenient().doReturn(Mono.just(HttpStatus.OK)).when(headSpec).exchangeToMono(any());
 
         ReflectionTestUtils.setField(validator, "webClient", mockWebClient);
         ReflectionTestUtils.setField(validator, "vocabularyClient", mockWebClient);
@@ -458,9 +473,14 @@ class ModelResponseValidatorTest {
      */
     @SuppressWarnings("unchecked")
     private void stubSingleFieldModel(UiField field) {
+        stubModel(field);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void stubModel(UiField... fields) {
         Section subSection = new Section();
         subSection.setName("testGroup");
-        subSection.setFields(List.of(field));
+        subSection.setFields(List.of(fields));
 
         Section topSection = new Section();
         topSection.setName("testSection");
@@ -636,6 +656,495 @@ class ModelResponseValidatorTest {
             field.setName("webpage");
 
             assertThrows(ValidationException.class, () -> validator.validateUrl(field, "file:///etc/passwd"));
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Strict URL checks and unavailable vocabularies, against a local HTTP server
+    // -------------------------------------------------------------------------
+
+    private static HttpServer startServer(HttpHandler handler) throws IOException {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        server.createContext("/", handler);
+        server.start();
+        return server;
+    }
+
+    private static HttpHandler status(int code) {
+        return exchange -> {
+            exchange.sendResponseHeaders(code, -1);
+            exchange.close();
+        };
+    }
+
+    private static String url(HttpServer server, String path) {
+        return "http://127.0.0.1:" + server.getAddress().getPort() + path;
+    }
+
+    private static int closedPort() throws IOException {
+        try (ServerSocket socket = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            return socket.getLocalPort();
+        }
+    }
+
+    /** A validator with real HTTP clients, allowed to reach the local test server. */
+    private ModelResponseValidator realValidator(Consumer<CatalogueLibProperties> customizer) {
+        return realValidator(customizer, null);
+    }
+
+    private ModelResponseValidator realValidator(Consumer<CatalogueLibProperties> customizer, PublicAddressGuard guard) {
+        CatalogueLibProperties properties = new CatalogueLibProperties();
+        properties.getModel().getValidation().setBaseUrl("http://localhost:8080");
+        properties.getModel().getValidation().setAllowPrivateAddresses(guard == null);
+        properties.getModel().getValidation().getUrl().setConnectTimeout(Duration.ofMillis(500));
+        properties.getModel().getValidation().getUrl().setResponseTimeout(Duration.ofMillis(500));
+        customizer.accept(properties);
+        return guard == null
+                ? new ModelResponseValidator(modelService, properties, objectMapper)
+                : new ModelResponseValidator(modelService, properties, objectMapper, guard);
+    }
+
+    private static Consumer<CatalogueLibProperties> onUnavailable(CatalogueLibProperties.OnUnavailable policy) {
+        return properties -> {
+            properties.getModel().getValidation().getUrl().setOnUnavailable(policy);
+            properties.getModel().getValidation().getVocabulary().setOnUnavailable(policy);
+        };
+    }
+
+    private UiField strictUrlField(String name) {
+        UrlProperties urlProperties = new UrlProperties();
+        urlProperties.setStrictValidation(true);
+        return buildField(name, FieldType.url, urlProperties);
+    }
+
+    private static LinkedHashMap<String, Object> resource(Map<String, Object> values) {
+        return new LinkedHashMap<>(values);
+    }
+
+    @Nested
+    class StrictUrlChecks {
+
+        private final UiField field = strictUrlField("webpage");
+
+        @Test
+        void successIsAccepted() throws Exception {
+            HttpServer server = startServer(status(200));
+            try {
+                realValidator(p -> {}).validateUrl(field, url(server, "/ok"));
+            } finally {
+                server.stop(0);
+            }
+        }
+
+        @Test
+        void clientErrorIsRejectedWithItsStatus() throws Exception {
+            HttpServer server = startServer(exchange -> status(exchange.getRequestURI().getPath().equals("/gone") ? 404 : 403).handle(exchange));
+            try {
+                ModelResponseValidator validator = realValidator(onUnavailable(CatalogueLibProperties.OnUnavailable.ACCEPT));
+                for (int code : List.of(404, 403)) {
+                    String url = url(server, code == 404 ? "/gone" : "/forbidden");
+                    ValidationException e = assertThrows(ValidationException.class, () -> validator.validateUrl(field, url));
+                    assertEquals(List.of(new ValidationException.InvalidUrl("webpage", url, ValidationException.Reason.STATUS, code)),
+                            e.getInvalidUrls());
+                }
+            } finally {
+                server.stop(0);
+            }
+        }
+
+        @Test
+        void headRejectedFallsBackToGetForTheFirstByte() throws Exception {
+            List<String> ranges = new CopyOnWriteArrayList<>();
+            HttpServer server = startServer(exchange -> {
+                if (exchange.getRequestMethod().equals("HEAD")) {
+                    status(405).handle(exchange);
+                } else {
+                    ranges.add(exchange.getRequestHeaders().getFirst("Range"));
+                    status(206).handle(exchange);
+                }
+            });
+            try {
+                realValidator(p -> {}).validateUrl(field, url(server, "/no-head"));
+                assertEquals(List.of("bytes=0-0"), ranges);
+            } finally {
+                server.stop(0);
+            }
+        }
+
+        @Test
+        void unavailableStatusFollowsThePolicy() throws Exception {
+            HttpServer server = startServer(exchange -> status(Integer.parseInt(exchange.getRequestURI().getPath().substring(1))).handle(exchange));
+            try {
+                ModelResponseValidator rejecting = realValidator(onUnavailable(CatalogueLibProperties.OnUnavailable.REJECT));
+                ModelResponseValidator accepting = realValidator(onUnavailable(CatalogueLibProperties.OnUnavailable.ACCEPT));
+                for (String code : List.of("503", "500", "429", "408")) {
+                    String url = url(server, "/" + code);
+                    ValidationException e = assertThrows(ValidationException.class, () -> rejecting.validateUrl(field, url));
+                    assertEquals(ValidationException.Reason.UNAVAILABLE, e.getInvalidUrls().getFirst().reason());
+                    assertDoesNotThrow(() -> accepting.validateUrl(field, url));
+                }
+            } finally {
+                server.stop(0);
+            }
+        }
+
+        @Test
+        void responseTimeoutFollowsThePolicy() throws Exception {
+            HttpServer server = startServer(exchange -> {
+                sleep(2000);
+                status(200).handle(exchange);
+            });
+            try {
+                String url = url(server, "/slow");
+                assertThrows(ValidationException.class,
+                        () -> realValidator(onUnavailable(CatalogueLibProperties.OnUnavailable.REJECT)).validateUrl(field, url));
+                assertDoesNotThrow(
+                        () -> realValidator(onUnavailable(CatalogueLibProperties.OnUnavailable.ACCEPT)).validateUrl(field, url));
+            } finally {
+                server.stop(0);
+            }
+        }
+
+        @Test
+        void refusedConnectionFollowsThePolicy() throws Exception {
+            String url = "http://127.0.0.1:" + closedPort() + "/";
+            ValidationException e = assertThrows(ValidationException.class,
+                    () -> realValidator(onUnavailable(CatalogueLibProperties.OnUnavailable.REJECT)).validateUrl(field, url));
+            assertEquals(ValidationException.Reason.UNAVAILABLE, e.getInvalidUrls().getFirst().reason());
+            assertDoesNotThrow(
+                    () -> realValidator(onUnavailable(CatalogueLibProperties.OnUnavailable.ACCEPT)).validateUrl(field, url));
+        }
+
+        @Test
+        void redirectsBeyondTheLimitAreRejected() throws Exception {
+            AtomicInteger requests = new AtomicInteger();
+            HttpServer server = startServer(exchange -> {
+                int hop = requests.getAndIncrement();
+                exchange.getResponseHeaders().add("Location", "/hop" + (hop + 1));
+                status(302).handle(exchange);
+            });
+            try {
+                ModelResponseValidator validator = realValidator(p -> p.getModel().getValidation().getUrl().setMaxRedirects(2));
+                ValidationException e = assertThrows(ValidationException.class,
+                        () -> validator.validateUrl(field, url(server, "/hop0")));
+                assertEquals(ValidationException.Reason.STATUS, e.getInvalidUrls().getFirst().reason());
+                assertEquals(3, requests.get());
+            } finally {
+                server.stop(0);
+            }
+        }
+
+        @Test
+        void allUrlsOfASubmissionAreReportedInFieldOrder() throws Exception {
+            HttpServer server = startServer(exchange -> status(exchange.getRequestURI().getPath().equals("/ok") ? 200 : 404).handle(exchange));
+            try {
+                stubModel(strictUrlField("first"), strictUrlField("second"), strictUrlField("third"));
+                ModelResponseValidator validator = realValidator(p -> {});
+                ValidationException e = assertThrows(ValidationException.class, () -> validator.validate(resource(Map.of(
+                        "first", url(server, "/missing-1"), "second", url(server, "/ok"), "third", url(server, "/missing-2"))),
+                        "test-model"));
+
+                assertEquals(List.of("first", "third"), e.getInvalidUrls().stream().map(ValidationException.InvalidUrl::field).toList());
+                assertTrue(e.getMessage().startsWith("2 URLs failed validation"), e.getMessage());
+            } finally {
+                server.stop(0);
+            }
+        }
+
+        @Test
+        void sameUrlInSeveralFieldsIsCheckedOnce() throws Exception {
+            AtomicInteger requests = new AtomicInteger();
+            HttpServer server = startServer(exchange -> {
+                requests.incrementAndGet();
+                status(200).handle(exchange);
+            });
+            try {
+                stubModel(strictUrlField("first"), strictUrlField("second"));
+                String url = url(server, "/shared");
+                realValidator(p -> {}).validate(resource(Map.of("first", url, "second", url)), "test-model");
+                assertEquals(1, requests.get());
+            } finally {
+                server.stop(0);
+            }
+        }
+
+        @Test
+        void urlsAreCheckedConcurrently() throws Exception {
+            HttpServer server = startServer(exchange -> {
+                sleep(300);
+                status(200).handle(exchange);
+            });
+            try {
+                stubModel(strictUrlField("a"), strictUrlField("b"), strictUrlField("c"), strictUrlField("d"));
+                ModelResponseValidator validator = realValidator(p -> p.getModel().getValidation().getUrl().setResponseTimeout(Duration.ofSeconds(5)));
+                long start = System.nanoTime();
+                validator.validate(resource(Map.of("a", url(server, "/a"), "b", url(server, "/b"),
+                        "c", url(server, "/c"), "d", url(server, "/d"))), "test-model");
+                assertTrue(Duration.ofNanos(System.nanoTime() - start).toMillis() < 1000);
+            } finally {
+                server.stop(0);
+            }
+        }
+
+        @Test
+        void urlsUncheckedWithinTheTotalTimeoutAlwaysFail() throws Exception {
+            HttpServer server = startServer(exchange -> {
+                sleep(2000);
+                status(200).handle(exchange);
+            });
+            try {
+                stubModel(strictUrlField("first"));
+                Consumer<CatalogueLibProperties> slowChecks = p -> {
+                    p.getModel().getValidation().getUrl().setResponseTimeout(Duration.ofSeconds(5));
+                    p.getModel().getValidation().getUrl().setTotalTimeout(Duration.ofMillis(200));
+                };
+                LinkedHashMap<String, Object> resource = resource(Map.of("first", url(server, "/slow")));
+
+                for (CatalogueLibProperties.OnUnavailable policy : CatalogueLibProperties.OnUnavailable.values()) {
+                    ValidationException e = assertThrows(ValidationException.class,
+                            () -> realValidator(slowChecks.andThen(onUnavailable(policy))).validate(resource, "test-model"));
+                    assertEquals(ValidationException.Reason.TIMEOUT, e.getInvalidUrls().getFirst().reason(), policy.name());
+                }
+            } finally {
+                server.stop(0);
+            }
+        }
+
+        @Test
+        void resolvingHostsCountsTowardsTheTotalTimeout() {
+            PublicAddressGuard slowResolver = new PublicAddressGuard(true) {
+                @Override
+                public void check(URI uri) {
+                    sleep(2000);
+                }
+            };
+            stubModel(strictUrlField("first"), strictUrlField("second"));
+            ModelResponseValidator validator = realValidator(onUnavailable(CatalogueLibProperties.OnUnavailable.ACCEPT)
+                    .andThen(p -> p.getModel().getValidation().getUrl().setTotalTimeout(Duration.ofMillis(300))), slowResolver);
+
+            long start = System.nanoTime();
+            ValidationException e = assertThrows(ValidationException.class, () -> validator.validate(resource(Map.of(
+                    "first", "https://one.example.org/", "second", "https://two.example.org/")), "test-model"));
+
+            assertTrue(Duration.ofNanos(System.nanoTime() - start).toMillis() < 1500);
+            assertEquals(List.of(ValidationException.Reason.TIMEOUT, ValidationException.Reason.TIMEOUT),
+                    e.getInvalidUrls().stream().map(ValidationException.InvalidUrl::reason).toList());
+        }
+    }
+
+    @Nested
+    class BlockedUrlsUnderLenientPolicy {
+
+        private final UiField field = strictUrlField("webpage");
+
+        @Test
+        void nonPublicAddressIsRejectedBeforeTheRequest() {
+            ModelResponseValidator validator = realValidator(onUnavailable(CatalogueLibProperties.OnUnavailable.ACCEPT),
+                    new PublicAddressGuard(false));
+            ValidationException e = assertThrows(ValidationException.class,
+                    () -> validator.validateUrl(field, "http://169.254.169.254/latest/meta-data/"));
+            assertEquals(ValidationException.Reason.NOT_ALLOWED, e.getInvalidUrls().getFirst().reason());
+        }
+
+        @Test
+        void nonPublicAddressReachedAtConnectTimeIsRejected() throws Exception {
+            AtomicInteger requests = new AtomicInteger();
+            HttpServer server = startServer(exchange -> {
+                requests.incrementAndGet();
+                status(200).handle(exchange);
+            });
+            try {
+                PublicAddressGuard passingPreRequestCheck = new PublicAddressGuard(false) {
+                    @Override
+                    public void check(URI uri) {
+                        // the connect-time check still applies
+                    }
+                };
+                stubModel(field);
+                ModelResponseValidator validator = realValidator(
+                        onUnavailable(CatalogueLibProperties.OnUnavailable.ACCEPT), passingPreRequestCheck);
+
+                ValidationException e = assertThrows(ValidationException.class,
+                        () -> validator.validate(resource("webpage", url(server, "/")), "test-model"));
+                assertEquals(ValidationException.Reason.NOT_ALLOWED, e.getInvalidUrls().getFirst().reason());
+                assertTrue(e.getMessage().contains("not allowed"), e.getMessage());
+                assertEquals(0, requests.get());
+            } finally {
+                server.stop(0);
+            }
+        }
+
+        @Test
+        void redirectToARefusedAddressIsNotFollowed() throws Exception {
+            AtomicInteger targetRequests = new AtomicInteger();
+            HttpServer target = startServer(exchange -> {
+                targetRequests.incrementAndGet();
+                status(200).handle(exchange);
+            });
+            String targetUrl = url(target, "/internal");
+            HttpServer origin = startServer(exchange -> {
+                exchange.getResponseHeaders().add("Location", targetUrl);
+                status(302).handle(exchange);
+            });
+            try {
+                String originUrl = url(origin, "/");
+                // allows the origin and refuses the redirect target; connections aren't address-checked, so only
+                // the redirect check stands between the two
+                PublicAddressGuard originOnly = new PublicAddressGuard(true) {
+                    @Override
+                    public void check(URI uri) {
+                        if (!uri.toString().equals(originUrl)) {
+                            throw new BlockedUrlException("URL points to a non-public address: " + uri);
+                        }
+                    }
+                };
+                ModelResponseValidator validator = realValidator(
+                        onUnavailable(CatalogueLibProperties.OnUnavailable.ACCEPT), originOnly);
+
+                ValidationException e = assertThrows(ValidationException.class, () -> validator.validateUrl(field, originUrl));
+                assertEquals(ValidationException.Reason.STATUS, e.getInvalidUrls().getFirst().reason());
+                assertEquals(0, targetRequests.get());
+            } finally {
+                origin.stop(0);
+                target.stop(0);
+            }
+        }
+    }
+
+    @Nested
+    class UnavailableVocabulary {
+
+        private UiField vocabularyField(String url) {
+            VocabularyProperties vocabulary = new VocabularyProperties();
+            vocabulary.setUrl(URI.create(url));
+            return buildField("domain", FieldType.vocabulary, vocabulary);
+        }
+
+        @Test
+        void absoluteVocabularyUnavailableFollowsThePolicy() throws Exception {
+            HttpServer server = startServer(status(503));
+            try {
+                stubModel(vocabularyField(url(server, "/vocabularies/domains")));
+                assertThrows(ValidationException.class, () -> realValidator(onUnavailable(CatalogueLibProperties.OnUnavailable.REJECT))
+                        .validate(resource("domain", "physics"), "test-model"));
+                assertDoesNotThrow(() -> realValidator(onUnavailable(CatalogueLibProperties.OnUnavailable.ACCEPT))
+                        .validate(resource("domain", "physics"), "test-model"));
+            } finally {
+                server.stop(0);
+            }
+        }
+
+        @Test
+        void unreachableAbsoluteVocabularyFollowsThePolicy() throws Exception {
+            stubModel(vocabularyField("http://127.0.0.1:" + closedPort() + "/vocabularies/domains"));
+            assertThrows(ValidationException.class, () -> realValidator(onUnavailable(CatalogueLibProperties.OnUnavailable.REJECT))
+                    .validate(resource("domain", "physics"), "test-model"));
+            assertDoesNotThrow(() -> realValidator(onUnavailable(CatalogueLibProperties.OnUnavailable.ACCEPT))
+                    .validate(resource("domain", "physics"), "test-model"));
+        }
+
+        @Test
+        void unknownValueIsRejectedEvenUnderTheLenientPolicy() throws Exception {
+            HttpServer server = startServer(status(404));
+            try {
+                stubModel(vocabularyField(url(server, "/vocabularies/domains")));
+                assertThrows(ValidationException.class, () -> realValidator(onUnavailable(CatalogueLibProperties.OnUnavailable.ACCEPT))
+                        .validate(resource("domain", "no-such-domain"), "test-model"));
+            } finally {
+                server.stop(0);
+            }
+        }
+
+        @Test
+        void vocabularyResolvedAgainstTheBaseUrlIsAlwaysRejectedWhenUnavailable() throws Exception {
+            HttpServer server = startServer(status(503));
+            try {
+                stubModel(vocabularyField("/vocabularies/domains"));
+                ModelResponseValidator validator = realValidator(onUnavailable(CatalogueLibProperties.OnUnavailable.ACCEPT)
+                        .andThen(p -> p.getModel().getValidation().setBaseUrl(url(server, ""))));
+                assertThrows(ValidationException.class, () -> validator.validate(resource("domain", "physics"), "test-model"));
+            } finally {
+                server.stop(0);
+            }
+        }
+
+        @Test
+        void submittedValueIsSentEncodedAndNeverDecoded() throws Exception {
+            List<String> rawPaths = new CopyOnWriteArrayList<>();
+            HttpServer server = startServer(exchange -> {
+                rawPaths.add(exchange.getRequestURI().getRawPath());
+                status(200).handle(exchange);
+            });
+            try {
+                stubModel(vocabularyField(url(server, "/vocabularies/domains")));
+                realValidator(onUnavailable(CatalogueLibProperties.OnUnavailable.ACCEPT))
+                        .validate(resource("domain", "a%2F..%2Fadmin"), "test-model");
+                assertEquals(List.of("/vocabularies/domains/a%252F..%252Fadmin"), rawPaths);
+            } finally {
+                server.stop(0);
+            }
+        }
+    }
+
+    @Nested
+    class FailureClassification {
+
+        private final URI uri = URI.create("https://vocab.example.org/domains/physics");
+
+        private WebClientRequestException requestFailure(Throwable cause) {
+            return new WebClientRequestException(cause, HttpMethod.GET, uri, new HttpHeaders());
+        }
+
+        @Test
+        void unknownHostIsNotUnavailable() {
+            WebClientRequestException e = requestFailure(new UnknownHostException("vocab.example.org"));
+            assertTrue(ModelResponseValidator.isUnknownHost(e));
+            assertFalse(ModelResponseValidator.isUnavailable(e));
+        }
+
+        @Test
+        void dnsTimeoutIsUnavailable() {
+            UnknownHostException unknownHost = new UnknownHostException("vocab.example.org");
+            unknownHost.initCause(new DnsNameResolverTimeoutException(new InetSocketAddress("127.0.0.1", 53),
+                    new DefaultDnsQuestion("vocab.example.org", DnsRecordType.A), "query timed out"));
+            WebClientRequestException e = requestFailure(unknownHost);
+            assertFalse(ModelResponseValidator.isUnknownHost(e));
+            assertTrue(ModelResponseValidator.isUnavailable(e));
+        }
+
+        @Test
+        void refusedConnectionIsUnavailable() {
+            assertTrue(ModelResponseValidator.isUnavailable(requestFailure(new ConnectException("Connection refused"))));
+        }
+
+        @Test
+        void refusalByTheAddressGuardIsNotUnavailable() {
+            assertFalse(ModelResponseValidator.isUnavailable(
+                    requestFailure(new BlockedUrlException("URL points to a non-public address"))));
+        }
+
+        @Test
+        void unknownVocabularyHostIsRejectedUnderTheLenientPolicy() {
+            VocabularyProperties vocabulary = new VocabularyProperties();
+            vocabulary.setUrl(URI.create("https://vocab.example.org/domains"));
+            stubModel(buildField("domain", FieldType.vocabulary, vocabulary));
+            ModelResponseValidator validator = realValidator(onUnavailable(CatalogueLibProperties.OnUnavailable.ACCEPT));
+            WebClient failingClient = mock(WebClient.class, RETURNS_DEEP_STUBS);
+            WebClient.RequestHeadersSpec<?> spec = failingClient.get().uri(any(URI.class));
+            doReturn(Mono.error(requestFailure(new UnknownHostException("vocab.example.org"))))
+                    .when(spec).exchangeToMono(any());
+            ReflectionTestUtils.setField(validator, "vocabularyClient", failingClient);
+
+            assertThrows(ValidationException.class, () -> validator.validate(resource("domain", "physics"), "test-model"));
+        }
+    }
+
+    private static void sleep(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 }
