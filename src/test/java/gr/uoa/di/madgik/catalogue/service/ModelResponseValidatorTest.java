@@ -580,6 +580,86 @@ class ModelResponseValidatorTest {
         return uris.getAllValues().stream().filter(Objects::nonNull).map(URI::toString).toList();
     }
 
+    // -------------------------------------------------------------------------
+    // Validation against an explicitly given model (several models per resourceType)
+    // -------------------------------------------------------------------------
+
+    @Nested
+    class ExplicitModel {
+
+        private static final String SECTION = "configurationTemplateInstance";
+
+        private Model modelWithFields(String id, boolean nullSubSections, UiField... fields) {
+            Section section = new Section();
+            section.setName(SECTION);
+            if (nullSubSections) {
+                section.setFields(List.of(fields));
+            } else {
+                Section subSection = new Section();
+                subSection.setName("group");
+                subSection.setFields(List.of(fields));
+                section.setSubSections(List.of(subSection));
+            }
+            Model model = new Model();
+            model.setId(id);
+            model.setResourceType("configuration_template_instance");
+            model.setSections(List.of(section));
+            return model;
+        }
+
+        private LinkedHashMap<String, Object> wrapped(String key, Object value) {
+            LinkedHashMap<String, Object> inner = new LinkedHashMap<>();
+            inner.put(key, value);
+            LinkedHashMap<String, Object> outer = new LinkedHashMap<>();
+            outer.put(SECTION, inner);
+            return outer;
+        }
+
+        @Test
+        void validResource_passesWithoutLookingTheModelUp() {
+            Model model = modelWithFields("m-a", false, buildField("title", FieldType.string, new CustomProperties()));
+
+            assertNotNull(validator.validate(wrapped("title", "hello"), model));
+            verifyNoInteractions(modelService);
+        }
+
+        @Test
+        void extraField_throws() {
+            Model model = modelWithFields("m-a", false, buildField("title", FieldType.string, new CustomProperties()));
+
+            ValidationException e = assertThrows(ValidationException.class,
+                    () -> validator.validate(wrapped("other", "x"), model));
+            assertTrue(e.getMessage().contains("Extra field"));
+        }
+
+        @Test
+        void sameResourceIsCheckedAgainstTheGivenModelOnly() {
+            Model modelA = modelWithFields("m-a", false, buildField("a", FieldType.string, new CustomProperties()));
+            Model modelB = modelWithFields("m-b", false, buildField("b", FieldType.string, new CustomProperties()));
+
+            assertNotNull(validator.validate(wrapped("a", "x"), modelA));
+            assertThrows(ValidationException.class, () -> validator.validate(wrapped("a", "x"), modelB));
+        }
+
+        @Test
+        void missingMandatoryField_throws() {
+            UiField field = buildField("title", FieldType.string, new CustomProperties());
+            field.getForm().setMandatory(true);
+            Model model = modelWithFields("m-a", false, field);
+
+            assertThrows(ValidationException.class, () -> validator.validate(wrapped("title", ""), model));
+        }
+
+        @Test
+        void emptySkeletonWithNullSubSections_doesNotThrowNullPointerException() {
+            Model model = modelWithFields("m-a", true);
+            LinkedHashMap<String, Object> resource = new LinkedHashMap<>();
+            resource.put(SECTION, new LinkedHashMap<String, Object>());
+
+            assertDoesNotThrow(() -> validator.validate(resource, model));
+        }
+    }
+
     @Nested
     class VocabularyUrlParameters {
 

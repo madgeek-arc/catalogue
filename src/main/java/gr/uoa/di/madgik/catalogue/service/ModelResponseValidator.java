@@ -343,24 +343,39 @@ public class ModelResponseValidator implements ResourceValidator {
                 logger.warn("Found more than one models, skipping validation : [resourceType={}]", resourceTypeName);
                 return resource;
             }
-            Model model = models.getFirst();
-            ValidationContext previous = context.get();
-            ValidationContext current = new ValidationContext(model);
-            context.set(current);
-            try {
-                validateResourceAgainstModel(resource, model.getSections());
-                T validated = validateSections(resource, model.getSections());
-                runUrlChecks(current.pendingUrlChecks.values());
-                return validated;
-            } finally {
-                if (previous == null) {
-                    context.remove();
-                } else {
-                    context.set(previous);
-                }
-            }
+            return validate(resource, models.getFirst());
         }
         return resource;
+    }
+
+    /**
+     * Validates a {@link T resource} against an explicitly given {@link Model}, instead of looking the model up by
+     * resource type. Use this when several models share the same resourceType and the caller knows which one applies
+     * (e.g. configuration template instances).
+     *
+     * @param resource the {@link Object resource} to validate.
+     * @param model    the {@link Model} to validate the resource against.
+     * @return {@link T}
+     */
+    public <T> T validate(T resource, Model model) {
+        if (!properties.getModel().getValidation().isEnabled()) {
+            return resource;
+        }
+        ValidationContext previous = context.get();
+        ValidationContext current = new ValidationContext(model);
+        context.set(current);
+        try {
+            validateResourceAgainstModel(resource, model.getSections());
+            T validated = validateSections(resource, model.getSections());
+            runUrlChecks(current.pendingUrlChecks.values());
+            return validated;
+        } finally {
+            if (previous == null) {
+                context.remove();
+            } else {
+                context.set(previous);
+            }
+        }
     }
 
     /**
@@ -1600,7 +1615,7 @@ public class ModelResponseValidator implements ResourceValidator {
     private <T> LinkedHashMap resourceToModelValidation(T obj, List<Section> sections) {
         Map<String, Object> modelFields = new HashMap<>();
         for (Section section : sections) {
-            for (Section subSection : section.getSubSections()) {
+            for (Section subSection : section.getSubSections() == null ? List.<Section>of() : section.getSubSections()) {
                 modelFields.putAll(buildModelFieldTree(subSection.getFields()));
             }
         }
