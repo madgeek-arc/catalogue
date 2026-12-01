@@ -1,8 +1,9 @@
 # Catalogue — API
 
-Catalogue's controllers are component-scanned into the **host application** and share its base URL,
-context path, security filter chain and springdoc OpenAPI document. There is no property to leave
-them out. (`CatalogueConfiguration` `@ComponentScan("gr.uoa.di.madgik.catalogue")`)
+Catalogue's controllers are registered in servlet **host applications** by the `CatalogueConfiguration`
+auto-configuration and share the host's base URL, context path, security filter chain and springdoc
+OpenAPI document. Each can be switched off with `catalogue-lib.web.<name>.enabled` or replaced by a
+host bean of the same type.
 
 | Item | Value |
 |---|---|
@@ -13,14 +14,15 @@ them out. (`CatalogueConfiguration` `@ComponentScan("gr.uoa.di.madgik.catalogue"
 
 ## Endpoint groups
 
-`FormsController` is mapped both at the root and under `/forms`, so each of its paths exists twice
-(for example `/models` and `/forms/models`).
+`FormsController` serves the model paths both at the root and under `/forms` (for example `/models`
+and `/forms/models`); the resource type preview exists only under `/forms`. `DataRequestController` is registered only when
+`catalogue-lib.web.data-request.enabled=true`.
 
 | Group | Paths | Purpose | Controller |
 |---|---|---|---|
-| Models | `POST/GET /forms/models`, `GET/PUT/DELETE /forms/models/{id}`, `DELETE /forms/models` | Manage form models. `DELETE /forms/models` deletes all models | `FormsController` |
-| Resource types | `POST /forms/resourceTypes` (body: a `Model`) | Create the registry resource type derived from a model | `FormsController` |
-| Data request | `POST /request/default` (body `DataRequest`: method, url, headers, body, params, expression, contentType) | Perform an outbound HTTP request to a public address and extract a value with JSONPath/XPath. Non-public targets get 400 | `DataRequestController` |
+| Models | `POST/GET /forms/models`, `GET/PUT/DELETE /forms/models/{id}` | Manage form models. `DELETE` returns 204 | `FormsController` |
+| Resource types | `POST /forms/resourceTypes` (body: a `Model`) | Return the registry resource type derived from a model (200), merged onto the existing resource type of the same name. Nothing is saved | `FormsController` |
+| Data request (off by default) | `POST /request/default` (body `DataRequest`: method, url, headers, body, params, expression, contentType) | Perform an outbound `GET` to a public address and extract a value with JSONPath/XPath. Other methods, a request body, non-public targets and hosts outside `catalogue-lib.data-request.allowed-hosts` get 400; only allowlisted headers are forwarded; upstream 5xx and oversized responses get 502 | `DataRequestController` |
 
 ## Errors
 

@@ -15,9 +15,9 @@ registered in the host application and appear in the host's springdoc OpenAPI do
 
 ## Securing the REST API
 
-The library has no authentication or authorisation, and every application that includes it gets its
-REST controllers, including model deletion and a generic outbound HTTP request endpoint
-(`/request/default`). **The consuming application is responsible for guarding those paths** in its
+The library has no authentication or authorisation, and every servlet application that includes it
+gets its REST controllers, including model deletion and, when enabled, a generic outbound HTTP request
+endpoint (`/request/default`). **The consuming application is responsible for guarding those paths** in its
 own security configuration. See [docs/security-model.md](docs/security-model.md).
 
 ## Prerequisites

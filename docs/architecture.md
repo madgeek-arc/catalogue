@@ -15,9 +15,10 @@
   remote lookups), and extra or unknown fields. (`service/ModelResponseValidator`; the
   registry's `GenericResourceManager` calls it)
 - **Derives registry resource types from models** (`ModelResourceTypeMapper`): index fields from the
-  model's fields, with paths, multiplicity, search capabilities and vocabulary relations. On request
-  (`POST /forms/resourceTypes`) or automatically on model create/update when enabled.
-- Exposes REST controllers for models, a deprecated generic item API, and a generic outbound
+  model's fields, with paths, multiplicity, search capabilities and vocabulary relations. Previewed
+  on request (`POST /forms/resourceTypes`, nothing saved) or saved automatically on model
+  create/update when enabled.
+- Exposes REST controllers for models, a resource type preview, and, when enabled, a generic outbound
   data-request endpoint. (`controller/*`)
 - Generates `target/catalogue-model.d.ts` (TypeScript interfaces and enums of `domain`,
   `domain.types` and `dto`) for frontends. (`pom.xml`)
@@ -33,11 +34,11 @@
 | Item | Value | Evidence |
 |---|---|---|
 | Java | 25 (`-parameters`) | `pom.xml` |
-| Spring Boot | 4.0.5. MVC controllers, `spring-boot-starter-webflux` for `WebClient`/`Mono` | `pom.xml` |
+| Spring Boot | 4.1.3. MVC controllers, `spring-boot-starter-webflux` for `WebClient`/`Mono` | `pom.xml` |
 | Registry | `registry-core-rest`, `registry-core-helper` 5.0.0 through `registry-bom` | `pom.xml` `registry.version` |
 | XML | `jakarta.xml.bind-api`. The `JAXBContext` comes from the registry (`registry.jaxb.include-packages`) | `pom.xml` |
 | JSON | Jackson 3 (`tools.jackson`, plus XML), Jayway JsonPath | `pom.xml` |
-| Observability | actuator, Micrometer tracing with OpenTelemetry (trace IDs in errors) | `pom.xml`, `GenericExceptionController` |
+| Observability | actuator, Micrometer tracing API; the host supplies the tracer (trace IDs in errors) | `pom.xml`, `GenericExceptionController` |
 | Logging | Logback through SLF4J (Spring Boot default) | `pom.xml` |
 
 ## Main modules and responsibilities
@@ -45,11 +46,11 @@
 | Package | Responsibility |
 |---|---|
 | `config` | `CatalogueConfiguration` (`@AutoConfiguration`, no component scan): `ModelService`, `IdGenerator`, `ModelResourceTypeMapper`, `ModelResponseValidator`, `SnippetTemplateCache`, `DataRequestService`, each replaceable by a host bean; the `catalogueResourceTypeSyncExecutor` for background resource type updates; and, in servlet applications, the controllers and exception advice behind `catalogue-lib.web.*`. `CatalogueLibProperties` (`catalogue-lib.*`) |
-| `controller` | `FormsController` (`/forms/...` and `/...`: models, resource types), `DataRequestController` (`/request/default`), `GenericExceptionController` (RFC 7807 errors for the whole application; replaced by a host subclass when there is one) |
+| `controller` | `FormsController` (models under `/forms/models` and `/models`, resource type preview under `/forms/resourceTypes`), `DataRequestController` (`/request/default`, off by default), `GenericExceptionController` (RFC 7807 errors for the whole application; replaced by a host subclass when there is one) |
 | `service` | `ModelService`/`DefaultModelService`, `ModelResourceTypeMapper`, `ModelResponseValidator`, `DataRequestService`/`DefaultDataRequestService`, `id.StringIdGenerator` |
-| `http` | `PublicAddressGuard`: refuses URLs that resolve to non-public addresses |
+| `http` | `PublicAddressGuard` (with `BlockedUrlException`): refuses URLs that resolve to non-public addresses, before the request and, through `PublicAddressSelector`, on the addresses being connected to |
 | `domain`, `domain.types`, `domain.jackson` | Form model and field-type properties, plus the Jackson 3 deserialiser for `TypeInfo` |
-| `dto`, `exception` | `IdLabel`, `ValidationException` |
+| `dto`, `exception` | `IdLabel`, `ValidationException`, `ServerError` (legacy error DTO) |
 
 ## Component diagram
 
@@ -58,7 +59,7 @@ flowchart LR
     UI[Frontend<br/>uses catalogue-model.d.ts] -- REST --> CTRL
     subgraph HOST[Host Spring Boot application]
         subgraph CAT[catalogue]
-            CTRL["Controllers<br/>/forms /models /request/default"] --> MS[DefaultModelService]
+            CTRL["Controllers<br/>/forms /models<br/>/request/default (optional)"] --> MS[DefaultModelService]
             MS --> MAP[ModelResourceTypeMapper]
             VAL[ModelResponseValidator] --> MS
             CTRL --> DRS[DefaultDataRequestService]
@@ -99,7 +100,8 @@ rewrites stored `class` properties of resource types from the 9.x package `catal
 ## Security
 
 The library's controllers are unauthenticated, and the consuming application guards them. Outbound
-requests from submitted data are limited to public addresses. See [security-model.md](security-model.md).
+requests to submitted URLs are limited to public addresses, checked before the request and at
+connect time. The data request endpoint is off by default. See [security-model.md](security-model.md).
 
 ## Significant design decisions
 
@@ -108,6 +110,4 @@ requests from submitted data are limited to public addresses. See [security-mode
   registry as its `ResourceValidator`.
 - **Shared typings**: TypeScript definitions are generated from the Java model at build time.
 
-Recorded decisions are in [decisions/](decisions/):
-
-- [0001 Resource type sync runs on a dedicated single-thread executor](decisions/0001-resource-type-sync-runs-on-dedicated-single-thread-executor.md)
+Design decisions are recorded in [decisions/](decisions/).

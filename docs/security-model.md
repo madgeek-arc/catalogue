@@ -2,29 +2,33 @@
 
 ## Authentication and authorisation
 
-The library defines no security configuration. All its controllers are added to the application that
-includes it, and there is no property to turn them off.
+The library defines no security configuration. Its controllers are added to the servlet application
+that includes it and can be switched off with `catalogue-lib.web.*.enabled`; the data request endpoint
+is off unless enabled ([ADR 0002](decisions/0002-data-request-endpoint-disabled-by-default.md)).
 
 ## Responsibility of the consuming application
 
 Guarding the library's REST paths is the responsibility of the application that includes it. Cover
-every path in the application's security configuration: `/forms/**`, `/models/**`, `/resourceTypes`
-and `/request/default` (relative to the context path; `FormsController` answers both at the
-root and under `/forms`). A rule that only lists some of them leaves the rest open.
+every path in the application's security configuration: `/forms/**`, `/models/**` and, when enabled,
+`/request/default` (relative to the context path; the model paths are served both at the root and
+under `/forms`). A rule that only lists some of them leaves the rest open.
 
 | Endpoint | Risk | Evidence | Recommended rule |
 |---|---|---|---|
-| `POST /request/default` | Outbound HTTP request with any method, caller-supplied headers and body, response returned to the caller. Limited to public addresses by default | `controller/DataRequestController`, `service/DefaultDataRequestService` | Authenticated users at minimum |
-| `POST/PUT/DELETE /forms/models**` and `/models**` (including delete-all) | Changing models changes the validation rules for every resource | `FormsController` | Admin only |
-| `POST /forms/resourceTypes`, `/resourceTypes` | Creates registry resource types (and their database views) | `FormsController` | Admin only |
+| `POST /request/default` (when enabled) | Outbound `GET` to a caller-chosen URL, response returned to the caller. Limited to public addresses and, when set, `allowed-hosts` | `controller/DataRequestController`, `service/DefaultDataRequestService` | Authenticated users at minimum |
+| `POST/PUT/DELETE /forms/models**` and `/models**` | Changing models changes the validation rules for every resource | `FormsController` | Admin only |
+| `POST /forms/resourceTypes` | Returns the resource type derived from a model, including the existing resource type it is merged onto; nothing is saved | `FormsController` | Admin only |
 
 ## Outbound requests from submitted data
 
+Addresses are checked before the request and again on the addresses being connected to
+([ADR 0003](decisions/0003-outbound-requests-to-submitted-urls-are-address-checked-at-connect-time.md)).
+
 | Request | Target | Protection | Evidence |
 |---|---|---|---|
-| Data request | URL in the request body | Only `http`/`https` URLs whose host resolves to public addresses. Loopback, private, link-local (including cloud metadata), carrier-grade NAT, multicast and IPv6 unique-local addresses get 400. Redirects aren't followed. 10 s connect and 30 s response timeouts | `DefaultDataRequestService`, `PublicAddressGuard`, `DefaultDataRequestServiceTest` |
-| URL field validation | Submitted URL values | Same address check, applied to the URL and to every redirect hop. 10 s timeouts | `ModelResponseValidator#validateUrl`, `ModelResponseValidatorTest$UrlAddressGuard` |
-| Vocabulary validation | Vocabulary URL from the model, or `catalogue-lib.model.validation.base-url` | Not address-checked: the host comes from configuration, and the submitted value only becomes a path segment | `ModelResponseValidator#validateVocabulary` |
+| Data request | URL in the request body | `GET` only, no request body, only `allowed-headers` forwarded (default `Accept`, `Accept-Language`). Host must be in `allowed-hosts` when set. Only `http`/`https` URLs whose host resolves to public addresses. Loopback, private, link-local (including cloud metadata), carrier-grade NAT, multicast, IPv6 unique-local and IPv6 transition addresses embedding an IPv4 address (IPv4-compatible, NAT64, 6to4, Teredo) get 400, as do numeric hosts other than a dotted-decimal IPv4 address. The check runs before the request and again on the addresses being connected to, so a host that resolves differently the second time (DNS rebinding) is refused too. Redirects aren't followed. 10 s connect and 30 s response timeouts, 256 KB response cap | `DefaultDataRequestService`, `PublicAddressGuard`, `PublicAddressSelector`, `DefaultDataRequestServiceTest`, `PublicAddressSelectorTest` |
+| URL field validation | Submitted URL values of fields with strict validation | Same address check, applied to the URL before the request, to every redirect target, and to the address of every connection. 10 s timeouts | `ModelResponseValidator#validateUrl`, `ModelResponseValidatorTest$UrlAddressGuard` |
+| Vocabulary validation | Vocabulary URL from the model, or `catalogue-lib.model.validation.base-url` | Not address-checked: the host comes from configuration. The submitted value is split on `/` and each part percent-encoded as a path segment (`.`/`..` rejected); a `dependsOn` value is fully encoded. Redirects are followed within the same origin, or to public addresses. A value that is itself an absolute URL is accepted without a lookup | `ModelResponseValidator#vocabularyLookupUri`, `ModelResponseValidatorTest$VocabularyLookupUri` |
 
 `catalogue-lib.data-request.allow-private-addresses` and
 `catalogue-lib.model.validation.allow-private-addresses` turn the address check off for deployments
@@ -33,7 +37,7 @@ that need internal targets.
 ## Input validation
 
 Model-driven validation covers types, patterns, required fields, dates, URLs and vocabularies, and
-rejects fields not defined in the model.. When no model, or more than one, exists for a
+rejects fields not defined in the model. When no model, or more than one, exists for a
 resource type, validation is skipped with a `WARN`.
 
 ## Error handling
