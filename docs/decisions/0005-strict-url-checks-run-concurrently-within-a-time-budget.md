@@ -37,8 +37,12 @@ upper bound, while the number of requests in flight stays limited.
 
 - URLs are collected while the fields are walked, de-duplicated, and checked after the walk, a fixed
   number at a time.
-- Each check resolves its host through the address guard and then requests the URL, with HEAD and a
-  GET for the first byte when HEAD is refused.
+- Before the request, the address guard checks the scheme and the host's form, without a DNS lookup.
+  The host is resolved once, by the HTTP client, and the addresses it connects to are checked then, as
+  [ADR 0003](0003-outbound-requests-to-submitted-urls-are-address-checked-at-connect-time.md) requires.
+  An unknown host and a DNS timeout can then be told apart, and resolution stops when the budget runs
+  out.
+- Each check requests the URL with HEAD, and a GET for the first byte when HEAD is refused.
 - Per URL: connect and response timeouts and a redirect limit. Per submission: a time budget that
   covers host resolution.
 - URLs not checked within the budget always fail, whatever the `on-unavailable` setting
@@ -62,7 +66,8 @@ upper bound, while the number of requests in flight stays limited.
 `ModelResponseValidatorTest$StrictUrlChecks`: `urlsAreCheckedConcurrently`,
 `sameUrlInSeveralFieldsIsCheckedOnce`, `redirectsBeyondTheLimitAreRejected`,
 `urlsUncheckedWithinTheTotalTimeoutAlwaysFail`, `resolvingHostsCountsTowardsTheTotalTimeout` and
-`headRejectedFallsBackToGetForTheFirstByte`.
+`headRejectedFallsBackToGetForTheFirstByte`; `$BlockedUrlsUnderLenientPolicy`:
+`hostNameResolvingToANonPublicAddressIsRejectedWithoutBeingFetched`.
 
 ## Pros and Cons of the Options
 
@@ -93,4 +98,6 @@ upper bound, while the number of requests in flight stays limited.
 The settings are `catalogue-lib.model.validation.url.concurrency`, `.connect-timeout`,
 `.response-timeout`, `.total-timeout` and `.max-redirects` (see [configuration](../configuration.md)).
 Failed URLs are reported together in the `invalidUrls` property of the error response (see
-[API](../api.md#url-validation-errors)). Revisit if vocabulary lookups need the same treatment.
+[API](../api.md#url-validation-errors)). For strict URL checks, this refines the pre-request check of
+[ADR 0003](0003-outbound-requests-to-submitted-urls-are-address-checked-at-connect-time.md): the DNS
+lookup is left to the connect-time check. Revisit if vocabulary lookups need the same treatment.

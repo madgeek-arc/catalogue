@@ -37,7 +37,6 @@ import org.springframework.web.util.UriComponentsBuilder;
 import org.springframework.web.util.UriUtils;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
-import reactor.core.scheduler.Schedulers;
 import io.netty.resolver.dns.DnsNameResolverTimeoutException;
 import gr.uoa.di.madgik.catalogue.http.BlockedUrlException;
 import gr.uoa.di.madgik.catalogue.http.PublicAddressGuard;
@@ -62,6 +61,7 @@ import java.time.format.DateTimeParseException;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeoutException;
+import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
@@ -118,6 +118,18 @@ public class ModelResponseValidator implements ResourceValidator {
                            CatalogueLibProperties properties,
                            ObjectMapper objectMapper,
                            PublicAddressGuard urlGuard) {
+        this(modelService, properties, objectMapper, urlGuard, UnaryOperator.identity());
+    }
+
+    /**
+     * @param urlClientCustomizer applied to the HTTP client of URL checks before the timeouts, the redirect policy
+     *                            and the address guard
+     */
+    ModelResponseValidator(ModelService modelService,
+                           CatalogueLibProperties properties,
+                           ObjectMapper objectMapper,
+                           PublicAddressGuard urlGuard,
+                           UnaryOperator<HttpClient> urlClientCustomizer) {
         this.modelService = modelService;
         this.properties = properties;
         this.objectMapper = objectMapper;
@@ -127,7 +139,7 @@ public class ModelResponseValidator implements ResourceValidator {
         CatalogueLibProperties.UrlCheckProperties urlChecks = properties.getModel().getValidation().getUrl();
         this.webClient = WebClient.builder()
                 .clientConnector(new ReactorClientHttpConnector(
-                        urlGuard.applyTo(HttpClient.create()
+                        urlGuard.applyTo(urlClientCustomizer.apply(HttpClient.create())
                                 .followRedirect((request, response) -> isAllowedRedirect(request, response))
                                 .responseTimeout(urlChecks.getResponseTimeout())
                                 .option(ChannelOption.CONNECT_TIMEOUT_MILLIS,
@@ -151,7 +163,8 @@ public class ModelResponseValidator implements ResourceValidator {
             return false;
         }
         URI target = redirectTarget(request, response);
-        return target != null && urlGuard.allows(target);
+        // runs on an event loop, so without a DNS lookup; the target's addresses are checked when connecting
+        return target != null && urlGuard.allowsWithoutResolving(target);
     }
 
     private boolean isAllowedVocabularyRedirect(HttpClientRequest request, HttpClientResponse response) {
@@ -835,14 +848,13 @@ public class ModelResponseValidator implements ResourceValidator {
     }
 
     /**
-     * Checks the URL against the address guard, which resolves its host, then requests it with HEAD, falling back
-     * to GET for servers that reject HEAD. The returned result never signals an error.
+     * Checks the URL's scheme and host form against the address guard, then requests it with HEAD, falling back to
+     * GET for servers that reject HEAD. The HTTP client resolves the host, and the guard checks the resolved
+     * addresses when connecting. The returned result never signals an error.
      */
     private Mono<UrlCheckResult> checkUrl(PendingUrlCheck check) {
         long start = System.nanoTime();
-        // the guard resolves the host with a blocking lookup, so it runs off the caller's thread
-        return Mono.fromRunnable(() -> urlGuard.check(check.uri()))
-                .subscribeOn(Schedulers.boundedElastic())
+        return Mono.fromRunnable(() -> urlGuard.checkWithoutResolving(check.uri()))
                 .then(Mono.defer(() -> requestStatus(check.uri())))
                 .map(status -> classify(check, status))
                 .onErrorResume(e -> Mono.just(classify(check, e)))

@@ -107,4 +107,25 @@ class PublicAddressGuardTest {
         assertFalse(guard.allows(URI.create("http://127.0.0.1/")));
         assertTrue(guard.allows(URI.create("https://8.8.8.8/")));
     }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"http://127.0.0.1/", "http://169.254.169.254/latest/meta-data/", "http://[::1]/",
+            "http://[::ffff:10.0.0.1]/", "http://0x7f000001/", "file:///etc/passwd", "http:///nohost"})
+    void checkWithoutResolvingRefusesNonPublicLiteralsAndInvalidUrls(String url) {
+        assertThrows(BlockedUrlException.class, () -> guard.checkWithoutResolving(URI.create(url)));
+    }
+
+    @Test
+    void checkWithoutResolvingLeavesHostNamesToTheConnectTimeCheck() {
+        // neither name is looked up: one resolves to loopback, the other does not exist
+        assertDoesNotThrow(() -> guard.checkWithoutResolving(URI.create("http://localhost:8080/")));
+        assertDoesNotThrow(() -> guard.checkWithoutResolving(URI.create("https://no-such-host.invalid/")));
+        assertDoesNotThrow(() -> guard.checkWithoutResolving(URI.create("https://8.8.8.8/")));
+    }
+
+    @Test
+    void allowsWithoutResolvingReportsTheCheckWithoutThrowing() {
+        assertFalse(guard.allowsWithoutResolving(URI.create("http://10.0.0.5/")));
+        assertTrue(guard.allowsWithoutResolving(URI.create("https://no-such-host.invalid/")));
+    }
 }

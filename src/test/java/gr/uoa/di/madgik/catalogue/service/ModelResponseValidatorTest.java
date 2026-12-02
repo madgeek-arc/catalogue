@@ -43,6 +43,14 @@ import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
+import java.util.function.UnaryOperator;
+import java.util.concurrent.TimeUnit;
+import io.netty.resolver.AddressResolver;
+import io.netty.resolver.AddressResolverGroup;
+import io.netty.resolver.InetNameResolver;
+import io.netty.util.concurrent.EventExecutor;
+import io.netty.util.concurrent.Promise;
+import reactor.netty.http.client.HttpClient;
 import gr.uoa.di.madgik.registry.domain.Paging;
 import gr.uoa.di.madgik.registry.domain.FacetFilter;
 import org.junit.jupiter.api.BeforeEach;
@@ -631,7 +639,7 @@ class ModelResponseValidatorTest {
                 // checked and to a private one when connected to (DNS rebinding).
                 PublicAddressGuard passingPreRequestCheck = new PublicAddressGuard(false) {
                     @Override
-                    public void check(URI uri) {
+                    public void checkWithoutResolving(URI uri) {
                         // the connect-time check still applies
                     }
                 };
@@ -694,15 +702,68 @@ class ModelResponseValidatorTest {
     }
 
     private ModelResponseValidator realValidator(Consumer<CatalogueLibProperties> customizer, PublicAddressGuard guard) {
+        return realValidator(customizer, guard, UnaryOperator.identity());
+    }
+
+    private ModelResponseValidator realValidator(Consumer<CatalogueLibProperties> customizer, PublicAddressGuard guard,
+                                                 UnaryOperator<HttpClient> urlClientCustomizer) {
         CatalogueLibProperties properties = new CatalogueLibProperties();
         properties.getModel().getValidation().setBaseUrl("http://localhost:8080");
         properties.getModel().getValidation().setAllowPrivateAddresses(guard == null);
         properties.getModel().getValidation().getUrl().setConnectTimeout(Duration.ofMillis(500));
         properties.getModel().getValidation().getUrl().setResponseTimeout(Duration.ofMillis(500));
         customizer.accept(properties);
-        return guard == null
-                ? new ModelResponseValidator(modelService, properties, objectMapper)
-                : new ModelResponseValidator(modelService, properties, objectMapper, guard);
+        PublicAddressGuard urlGuard = guard != null ? guard
+                : new PublicAddressGuard(properties.getModel().getValidation().isAllowPrivateAddresses());
+        return new ModelResponseValidator(modelService, properties, objectMapper, urlGuard, urlClientCustomizer);
+    }
+
+    private interface HostAnswer {
+        InetAddress resolve(String host) throws Exception;
+    }
+
+    /** URL checks resolve every host name with {@code answer}, after {@code delay}. */
+    private static UnaryOperator<HttpClient> resolving(Duration delay, HostAnswer answer) {
+        AddressResolverGroup<InetSocketAddress> group = new AddressResolverGroup<>() {
+            @Override
+            protected AddressResolver<InetSocketAddress> newResolver(EventExecutor executor) {
+                return new InetNameResolver(executor) {
+                    @Override
+                    protected void doResolve(String host, Promise<InetAddress> promise) {
+                        executor.schedule(() -> {
+                            try {
+                                promise.setSuccess(answer.resolve(host));
+                            } catch (Exception e) {
+                                promise.setFailure(e);
+                            }
+                        }, delay.toMillis(), TimeUnit.MILLISECONDS);
+                    }
+
+                    @Override
+                    protected void doResolveAll(String host, Promise<List<InetAddress>> promise) {
+                        executor.schedule(() -> {
+                            try {
+                                promise.setSuccess(List.of(answer.resolve(host)));
+                            } catch (Exception e) {
+                                promise.setFailure(e);
+                            }
+                        }, delay.toMillis(), TimeUnit.MILLISECONDS);
+                    }
+                }.asAddressResolver();
+            }
+        };
+        return client -> client.resolver(group);
+    }
+
+    private static UnaryOperator<HttpClient> resolving(HostAnswer answer) {
+        return resolving(Duration.ZERO, answer);
+    }
+
+    private static UnknownHostException dnsTimeout(String host) {
+        UnknownHostException unknownHost = new UnknownHostException(host);
+        unknownHost.initCause(new DnsNameResolverTimeoutException(new InetSocketAddress("127.0.0.1", 53),
+                new DefaultDnsQuestion(host, DnsRecordType.A), "query timed out"));
+        return unknownHost;
     }
 
     private static Consumer<CatalogueLibProperties> onUnavailable(CatalogueLibProperties.OnUnavailable policy) {
@@ -913,15 +974,10 @@ class ModelResponseValidatorTest {
 
         @Test
         void resolvingHostsCountsTowardsTheTotalTimeout() {
-            PublicAddressGuard slowResolver = new PublicAddressGuard(true) {
-                @Override
-                public void check(URI uri) {
-                    sleep(2000);
-                }
-            };
             stubModel(strictUrlField("first"), strictUrlField("second"));
             ModelResponseValidator validator = realValidator(onUnavailable(CatalogueLibProperties.OnUnavailable.ACCEPT)
-                    .andThen(p -> p.getModel().getValidation().getUrl().setTotalTimeout(Duration.ofMillis(300))), slowResolver);
+                            .andThen(p -> p.getModel().getValidation().getUrl().setTotalTimeout(Duration.ofMillis(300))),
+                    null, resolving(Duration.ofSeconds(2), host -> InetAddress.getLoopbackAddress()));
 
             long start = System.nanoTime();
             ValidationException e = assertThrows(ValidationException.class, () -> validator.validate(resource(Map.of(
@@ -930,6 +986,34 @@ class ModelResponseValidatorTest {
             assertTrue(Duration.ofNanos(System.nanoTime() - start).toMillis() < 1500);
             assertEquals(List.of(ValidationException.Reason.TIMEOUT, ValidationException.Reason.TIMEOUT),
                     e.getInvalidUrls().stream().map(ValidationException.InvalidUrl::reason).toList());
+        }
+
+        @Test
+        void unknownHostIsRejectedUnderEitherPolicy() {
+            String url = "https://no-such-host.example.org/";
+            UnaryOperator<HttpClient> nxdomain = resolving(host -> {
+                throw new UnknownHostException(host);
+            });
+            for (CatalogueLibProperties.OnUnavailable policy : CatalogueLibProperties.OnUnavailable.values()) {
+                ValidationException e = assertThrows(ValidationException.class,
+                        () -> realValidator(onUnavailable(policy), new PublicAddressGuard(false), nxdomain).validateUrl(field, url));
+                assertEquals(List.of(new ValidationException.InvalidUrl("webpage", url, ValidationException.Reason.UNKNOWN_HOST, null)),
+                        e.getInvalidUrls(), policy.name());
+            }
+        }
+
+        @Test
+        void dnsTimeoutFollowsThePolicy() {
+            String url = "https://slow-dns.example.org/";
+            UnaryOperator<HttpClient> timingOut = resolving(host -> {
+                throw dnsTimeout(host);
+            });
+            ValidationException e = assertThrows(ValidationException.class,
+                    () -> realValidator(onUnavailable(CatalogueLibProperties.OnUnavailable.REJECT), new PublicAddressGuard(false), timingOut)
+                            .validateUrl(field, url));
+            assertEquals(ValidationException.Reason.UNAVAILABLE, e.getInvalidUrls().getFirst().reason());
+            assertDoesNotThrow(() -> realValidator(onUnavailable(CatalogueLibProperties.OnUnavailable.ACCEPT), new PublicAddressGuard(false), timingOut)
+                    .validateUrl(field, url));
         }
     }
 
@@ -957,7 +1041,7 @@ class ModelResponseValidatorTest {
             try {
                 PublicAddressGuard passingPreRequestCheck = new PublicAddressGuard(false) {
                     @Override
-                    public void check(URI uri) {
+                    public void checkWithoutResolving(URI uri) {
                         // the connect-time check still applies
                     }
                 };
@@ -969,6 +1053,26 @@ class ModelResponseValidatorTest {
                         () -> validator.validate(resource("webpage", url(server, "/")), "test-model"));
                 assertEquals(ValidationException.Reason.NOT_ALLOWED, e.getInvalidUrls().getFirst().reason());
                 assertTrue(e.getMessage().contains("not allowed"), e.getMessage());
+                assertEquals(0, requests.get());
+            } finally {
+                server.stop(0);
+            }
+        }
+
+        @Test
+        void hostNameResolvingToANonPublicAddressIsRejectedWithoutBeingFetched() throws Exception {
+            AtomicInteger requests = new AtomicInteger();
+            HttpServer server = startServer(exchange -> {
+                requests.incrementAndGet();
+                status(200).handle(exchange);
+            });
+            try {
+                String url = "http://internal.example.org:" + server.getAddress().getPort() + "/";
+                ModelResponseValidator validator = realValidator(onUnavailable(CatalogueLibProperties.OnUnavailable.ACCEPT),
+                        new PublicAddressGuard(false), resolving(host -> InetAddress.getLoopbackAddress()));
+
+                ValidationException e = assertThrows(ValidationException.class, () -> validator.validateUrl(field, url));
+                assertEquals(ValidationException.Reason.NOT_ALLOWED, e.getInvalidUrls().getFirst().reason());
                 assertEquals(0, requests.get());
             } finally {
                 server.stop(0);
@@ -993,7 +1097,7 @@ class ModelResponseValidatorTest {
                 // the redirect check stands between the two
                 PublicAddressGuard originOnly = new PublicAddressGuard(true) {
                     @Override
-                    public void check(URI uri) {
+                    public void checkWithoutResolving(URI uri) {
                         if (!uri.toString().equals(originUrl)) {
                             throw new BlockedUrlException("URL points to a non-public address: " + uri);
                         }
@@ -1105,10 +1209,7 @@ class ModelResponseValidatorTest {
 
         @Test
         void dnsTimeoutIsUnavailable() {
-            UnknownHostException unknownHost = new UnknownHostException("vocab.example.org");
-            unknownHost.initCause(new DnsNameResolverTimeoutException(new InetSocketAddress("127.0.0.1", 53),
-                    new DefaultDnsQuestion("vocab.example.org", DnsRecordType.A), "query timed out"));
-            WebClientRequestException e = requestFailure(unknownHost);
+            WebClientRequestException e = requestFailure(dnsTimeout("vocab.example.org"));
             assertFalse(ModelResponseValidator.isUnknownHost(e));
             assertTrue(ModelResponseValidator.isUnavailable(e));
         }

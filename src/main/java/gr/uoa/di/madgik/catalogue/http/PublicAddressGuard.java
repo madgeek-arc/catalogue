@@ -35,8 +35,9 @@ import java.util.regex.Pattern;
  * <p>{@link #check(URI)} runs before a request is sent and gives an early, descriptive refusal. The HTTP
  * client resolves the host again when it connects, so {@link #applyTo(HttpClient)} must also be used on
  * the client: it checks the addresses actually being connected to, which covers DNS rebinding and every
- * redirect hop. Neither check applies when requests go through an HTTP proxy, since the proxy resolves
- * the target.
+ * redirect hop. {@link #checkWithoutResolving(URI)} is the same pre-request check without the DNS lookup,
+ * for clients that leave resolution to the connect-time check. Neither check applies when requests go
+ * through an HTTP proxy, since the proxy resolves the target.
  */
 public class PublicAddressGuard {
 
@@ -57,9 +58,36 @@ public class PublicAddressGuard {
     }
 
     /**
+     * Checks the scheme, the host and, unless private addresses are allowed, every address the host resolves to.
+     *
      * @throws BlockedUrlException if the URL may not be fetched
      */
     public void check(URI uri) {
+        checkWithoutResolving(uri);
+        if (allowPrivateAddresses || isAddressLiteral(uri.getHost())) {
+            return;
+        }
+        InetAddress[] addresses;
+        try {
+            addresses = InetAddress.getAllByName(uri.getHost());
+        } catch (UnknownHostException e) {
+            throw new BlockedUrlException("Host could not be resolved: " + uri.getHost());
+        }
+        for (InetAddress address : addresses) {
+            if (!isPublic(address)) {
+                throw new BlockedUrlException("URL points to a non-public address: " + uri);
+            }
+        }
+    }
+
+    /**
+     * Checks the scheme and the host without a DNS lookup: unless private addresses are allowed, a numeric host
+     * must be a canonical dotted quad, and a host written as an IP address must be public. Addresses of host
+     * names are left to the connect-time check of {@link #applyTo(HttpClient)}.
+     *
+     * @throws BlockedUrlException if the URL may not be fetched
+     */
+    public void checkWithoutResolving(URI uri) {
         String scheme = uri.getScheme();
         if (scheme == null || !(scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https"))) {
             throw new BlockedUrlException("Only http and https URLs are allowed: " + uri);
@@ -74,17 +102,22 @@ public class PublicAddressGuard {
         if (NUMERIC_HOST.matcher(host).matches() && !CANONICAL_IPV4.matcher(host).matches()) {
             throw new BlockedUrlException("Numeric hosts must be written as a dotted-decimal IPv4 address: " + uri);
         }
-        InetAddress[] addresses;
-        try {
-            addresses = InetAddress.getAllByName(host);
-        } catch (UnknownHostException e) {
-            throw new BlockedUrlException("Host could not be resolved: " + host);
-        }
-        for (InetAddress address : addresses) {
+        if (isAddressLiteral(host)) {
+            InetAddress address;
+            try {
+                // an address literal is parsed, not looked up
+                address = InetAddress.getByName(host);
+            } catch (UnknownHostException e) {
+                throw new BlockedUrlException("URL has an invalid address: " + uri);
+            }
             if (!isPublic(address)) {
                 throw new BlockedUrlException("URL points to a non-public address: " + uri);
             }
         }
+    }
+
+    private static boolean isAddressLiteral(String host) {
+        return CANONICAL_IPV4.matcher(host).matches() || host.startsWith("[");
     }
 
     /**
@@ -93,6 +126,18 @@ public class PublicAddressGuard {
     public boolean allows(URI uri) {
         try {
             check(uri);
+            return true;
+        } catch (BlockedUrlException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Returns whether the URL passes {@link #checkWithoutResolving(URI)}, without throwing.
+     */
+    public boolean allowsWithoutResolving(URI uri) {
+        try {
+            checkWithoutResolving(uri);
             return true;
         } catch (BlockedUrlException e) {
             return false;

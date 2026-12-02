@@ -65,7 +65,8 @@ verification keep it, and it fits the existing configuration without changes to 
 under both settings), `$BlockedUrlsUnderLenientPolicy` (refused addresses before the request, at
 connect time and on a redirect, under `accept`), `$UnavailableVocabulary` and
 `$FailureClassification` (unknown hosts and DNS timeouts, including an unknown vocabulary host under
-`accept`).
+`accept`), and `$StrictUrlChecks`: `unknownHostIsRejectedUnderEitherPolicy` and
+`dnsTimeoutFollowsThePolicy`.
 
 ## Pros and Cons of the Options
 
