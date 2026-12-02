@@ -32,7 +32,7 @@ A host advice for the same exception types wins only with a higher precedence.
 
 | Exception | Status |
 |---|---|
-| `ValidationException`, `ServiceException`, `UnsupportedSearchParameterException` | 400 |
+| `ValidationException`, `ServiceException`, `UnsupportedSearchParameterException` | 400 (a validation error caused by URL field values also lists them in `invalidUrls`, see [URL validation errors](#url-validation-errors)) |
 | `InsufficientAuthenticationException` | 401 |
 | `AccessDeniedException` | 403 |
 | `ResourceNotFoundException` | 404 |
@@ -42,3 +42,22 @@ A host advice for the same exception types wins only with a higher precedence.
 | `ResourceException`, `HttpClientErrorException` | their own status |
 | `MethodArgumentNotValidException` and other Spring `ErrorResponse` exceptions | their own status |
 | Anything else | 500, with a generic message. The exception is logged at `ERROR` |
+
+### URL validation errors
+
+Strict URL checks run after the other field validations of a submission pass. When they fail, the
+problem detail carries every failed URL, in field order, in an `invalidUrls` property:
+
+```json
+"invalidUrls": [
+  { "field": "webpage", "url": "https://example.org/missing", "reason": "status", "status": 404 },
+  { "field": "logo", "url": "http://169.254.169.254/", "reason": "not-allowed" }
+]
+```
+
+`reason` is one of `not-allowed` (non-public address, before the request or at connect time, including
+a redirect to a host name that resolves to one), `status` (non-success answer, too many redirects, or a
+redirect to a non-public IP address or a non-http(s) URL, with the 3xx code), `unknown-host`, `unavailable` (only when `catalogue-lib.model.validation.url.on-unavailable`
+is `reject`), `timeout` (not checked within `catalogue-lib.model.validation.url.total-timeout`) and
+`error` (any other failure, such as a failed TLS handshake or a malformed answer). `status` is present
+for `status` and for `unavailable` answers.

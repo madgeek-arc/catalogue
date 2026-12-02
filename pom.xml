@@ -25,6 +25,8 @@
         <java.version>25</java.version>
         <registry.version>5.0.0-SNAPSHOT</registry.version>
         <typescript-generator-maven-plugin.version>3.2.1263</typescript-generator-maven-plugin.version>
+        <!-- tests tagged stress run only with the stress profile: mvn test -Pstress -->
+        <excludedGroups>stress</excludedGroups>
     </properties>
 
     <dependencyManagement>
@@ -209,5 +211,15 @@
             </resource>
         </resources>
     </build>
+
+    <profiles>
+        <profile>
+            <id>stress</id>
+            <properties>
+                <excludedGroups/>
+                <groups>stress</groups>
+            </properties>
+        </profile>
+    </profiles>
 
 </project>

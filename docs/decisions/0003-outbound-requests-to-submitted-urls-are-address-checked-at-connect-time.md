@@ -91,3 +91,5 @@ Applies to the data request endpoint
 ([ADR 0002](0002-data-request-endpoint-disabled-by-default.md)) and to strict URL validation. The
 opt-outs are `catalogue-lib.data-request.allow-private-addresses` and
 `catalogue-lib.model.validation.allow-private-addresses` (see [configuration](../configuration.md)).
+Refined by [ADR 0005](0005-strict-url-checks-run-concurrently-within-a-time-budget.md) (2026-12-02)
+for strict URL checks.

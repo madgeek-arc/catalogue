@@ -29,27 +29,35 @@ import org.slf4j.LoggerFactory;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.client.reactive.ReactorClientHttpConnector;
-import org.springframework.web.reactive.function.client.ClientResponse;
 import org.springframework.web.reactive.function.client.WebClient;
 import org.springframework.web.reactive.function.client.WebClientRequestException;
-import org.springframework.web.reactive.function.client.WebClientResponseException;
 import org.springframework.web.util.UriComponentsBuilder;
 import org.springframework.web.util.UriUtils;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import io.netty.handler.ssl.SslHandshakeTimeoutException;
+import io.netty.resolver.dns.DnsNameResolverTimeoutException;
+import reactor.netty.http.client.PrematureCloseException;
+import javax.net.ssl.SSLException;
 import gr.uoa.di.madgik.catalogue.http.BlockedUrlException;
 import gr.uoa.di.madgik.catalogue.http.PublicAddressGuard;
 import reactor.netty.http.client.HttpClientRequest;
 import reactor.netty.http.client.HttpClientResponse;
+import reactor.netty.http.Http11SslContextSpec;
 import reactor.netty.http.client.HttpClient;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.core.type.TypeReference;
 
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.net.SocketException;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.LocalDate;
@@ -58,6 +66,10 @@ import java.time.OffsetDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeoutException;
+import java.util.function.BiFunction;
+import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
@@ -70,13 +82,41 @@ public class ModelResponseValidator implements ResourceValidator {
     private final ObjectMapper objectMapper;
 
     /**
-     * Model of the resource being validated by the current thread. The validator is a shared singleton, so the
-     * model can't be kept in a plain field.
+     * State of the validation run by the current thread. The validator is a shared singleton, so this can't be kept
+     * in plain fields.
      */
-    private final ThreadLocal<Model> currentModel = new ThreadLocal<>();
+    private final ThreadLocal<ValidationContext> context = new ThreadLocal<>();
+
+    /**
+     * The model of the resource being validated and the strict URL checks collected while walking its fields,
+     * keyed by URL so each distinct URL is checked once.
+     */
+    private static final class ValidationContext {
+        private final Model model;
+        private final Map<String, PendingUrlCheck> pendingUrlChecks = new LinkedHashMap<>();
+
+        private ValidationContext(Model model) {
+            this.model = model;
+        }
+    }
+
+    /**
+     * A strict URL to check, parsed but not yet checked against the address guard.
+     */
+    private record PendingUrlCheck(UiField field, String url, URI uri) {
+    }
+
+    private enum UrlCheckOutcome { OK, INVALID_STATUS, UNKNOWN_HOST, BLOCKED, UNAVAILABLE, NOT_CHECKED, ERROR }
+
+    private record UrlCheckResult(PendingUrlCheck check, UrlCheckOutcome outcome, Integer status, String detail) {
+    }
 
     private final PublicAddressGuard urlGuard;
-    private final WebClient webClient;
+    private final HttpClient urlCheckClient;
+    /**
+     * Requests a URL with the given method and returns its status code, after any redirects followed.
+     */
+    private final BiFunction<HttpMethod, URI, Mono<Integer>> statusRequest;
     private final WebClient vocabularyClient;
 
     public ModelResponseValidator(@Lazy ModelService modelService,
@@ -90,20 +130,50 @@ public class ModelResponseValidator implements ResourceValidator {
                            CatalogueLibProperties properties,
                            ObjectMapper objectMapper,
                            PublicAddressGuard urlGuard) {
+        this(modelService, properties, objectMapper, urlGuard, UnaryOperator.identity());
+    }
+
+    /**
+     * @param urlClientCustomizer applied to the HTTP client of URL checks before the timeouts, the redirect policy
+     *                            and the address guard
+     */
+    ModelResponseValidator(ModelService modelService,
+                           CatalogueLibProperties properties,
+                           ObjectMapper objectMapper,
+                           PublicAddressGuard urlGuard,
+                           UnaryOperator<HttpClient> urlClientCustomizer) {
+        this(modelService, properties, objectMapper, urlGuard, urlClientCustomizer, UnaryOperator.identity());
+    }
+
+    /**
+     * @param urlClientCustomizer     applied to the HTTP client of URL checks before the timeouts, the redirect
+     *                                policy and the address guard
+     * @param statusRequestDecorator  wraps the function that requests a URL with a method and returns its status
+     */
+    ModelResponseValidator(ModelService modelService,
+                           CatalogueLibProperties properties,
+                           ObjectMapper objectMapper,
+                           PublicAddressGuard urlGuard,
+                           UnaryOperator<HttpClient> urlClientCustomizer,
+                           UnaryOperator<BiFunction<HttpMethod, URI, Mono<Integer>>> statusRequestDecorator) {
         this.modelService = modelService;
         this.properties = properties;
         this.objectMapper = objectMapper;
         this.urlGuard = urlGuard;
         // Redirects are followed only to URLs the guard allows, and every connection, including redirect hops,
-        // is refused unless it goes to a public address.
-        this.webClient = WebClient.builder()
-                .clientConnector(new ReactorClientHttpConnector(
-                        urlGuard.applyTo(HttpClient.create()
-                                .followRedirect((request, response) -> isAllowedRedirect(request, response))
-                                .responseTimeout(Duration.ofSeconds(10))
-                                .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 10000))
-                ))
-                .build();
+        // is refused unless it goes to a public address. Every connection is closed once the status is read, so
+        // connections aren't pooled.
+        CatalogueLibProperties.UrlCheckProperties urlChecks = properties.getModel().getValidation().getUrl();
+        this.urlCheckClient = urlGuard.applyTo(urlClientCustomizer.apply(HttpClient.newConnection())
+                .followRedirect((request, response) -> isAllowedRedirect(request, response))
+                .responseTimeout(urlChecks.getResponseTimeout())
+                .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, Math.toIntExact(urlChecks.getConnectTimeout().toMillis()))
+                .secure(spec -> spec.sslContext(Http11SslContextSpec.forClient())
+                        .handshakeTimeout(urlChecks.getConnectTimeout()))
+                .headers(headers -> headers
+                        .set(HttpHeaders.USER_AGENT, urlChecks.getUserAgent())
+                        .set(HttpHeaders.ACCEPT, "*/*")));
+        this.statusRequest = statusRequestDecorator.apply(this::requestStatusLine);
         // Vocabulary hosts come from the model or catalogue-lib.model.validation.base-url, not from submitted values,
         // and may be private. Redirects are followed within the same origin, or to URLs the guard allows.
         this.vocabularyClient = WebClient.builder()
@@ -117,8 +187,12 @@ public class ModelResponseValidator implements ResourceValidator {
     }
 
     private boolean isAllowedRedirect(HttpClientRequest request, HttpClientResponse response) {
+        if (request.redirectedFrom().length >= properties.getModel().getValidation().getUrl().getMaxRedirects()) {
+            return false;
+        }
         URI target = redirectTarget(request, response);
-        return target != null && urlGuard.allows(target);
+        // runs on an event loop, so without a DNS lookup; the target's addresses are checked when connecting
+        return target != null && urlGuard.allowsWithoutResolving(target);
     }
 
     private boolean isAllowedVocabularyRedirect(HttpClientRequest request, HttpClientResponse response) {
@@ -212,12 +286,20 @@ public class ModelResponseValidator implements ResourceValidator {
                 return resource;
             }
             Model model = models.getFirst();
-            currentModel.set(model);
+            ValidationContext previous = context.get();
+            ValidationContext current = new ValidationContext(model);
+            context.set(current);
             try {
                 validateResourceAgainstModel(resource, model.getSections());
-                return validateSections(resource, model.getSections());
+                T validated = validateSections(resource, model.getSections());
+                runUrlChecks(current.pendingUrlChecks.values());
+                return validated;
             } finally {
-                currentModel.remove();
+                if (previous == null) {
+                    context.remove();
+                } else {
+                    context.set(previous);
+                }
             }
         }
         return resource;
@@ -483,7 +565,13 @@ public class ModelResponseValidator implements ResourceValidator {
             case url -> {
                 validatePattern(value, URL_PATTERN, path);
                 if (((UrlProperties) typeInfo.getProperties()).isStrictValidation()) {
-                    validateUrl(field, value.toString().trim());
+                    String url = value.toString().trim();
+                    ValidationContext ctx = context.get();
+                    if (ctx == null) {
+                        validateUrl(field, url);
+                    } else {
+                        queueUrlCheck(ctx, field, url);
+                    }
                 }
             }
             // TODO: Vocabulary is scheduled to change
@@ -734,57 +822,291 @@ public class ModelResponseValidator implements ResourceValidator {
     }
 
 
+    /**
+     * Checks that the URL may be fetched and answers with a success status, following allowed redirects. A URL
+     * whose host is unavailable is handled according to {@code catalogue-lib.model.validation.url.on-unavailable};
+     * a URL pointing to an address the guard refuses is always rejected.
+     *
+     * @throws ValidationException if the URL fails the check
+     */
     public void validateUrl(UiField field, String url) {
+        runUrlChecks(List.of(new PendingUrlCheck(field, url, parseUrl(url))));
+    }
+
+    private void queueUrlCheck(ValidationContext ctx, UiField field, String url) {
+        if (!ctx.pendingUrlChecks.containsKey(url)) {
+            ctx.pendingUrlChecks.put(url, new PendingUrlCheck(field, url, parseUrl(url)));
+        }
+    }
+
+    private static URI parseUrl(String url) {
         try {
-            URI uri = new URI(url);
-            try {
-                urlGuard.check(uri);
-            } catch (BlockedUrlException e) {
-                throw urlNotAllowed(field, url, e);
-            }
-
-            ClientResponse response = webClient.head()
-                    .uri(uri)
-                    .exchangeToMono(Mono::just)
-                    .block();
-
-            // Fallback to GET for servers that reject HEAD
-            if (response != null && response.statusCode().isSameCodeAs(HttpStatus.METHOD_NOT_ALLOWED)) {
-                response = webClient.get()
-                        .uri(uri)
-                        .exchangeToMono(Mono::just)
-                        .block();
-            }
-
-            if (response == null) {
-                throw new ValidationException("Failed to validate URL: " + url);
-            }
-
-            HttpStatusCode statusCode = response.statusCode();
-            if (!statusCode.is2xxSuccessful()) {
-                String fieldName = (field != null) ? field.getName() : "unknown";
-                throw new ValidationException(
-                        String.format("Field [%s]: the URL you provided '%s' responded with error code: %d",
-                                fieldName, uri, statusCode.value()));
-            }
-        } catch (ValidationException e) {
-            throw e;
-        } catch (WebClientRequestException e) {
-            for (Throwable cause = e; cause != null; cause = cause.getCause()) {
-                if (cause instanceof BlockedUrlException blocked) {
-                    throw urlNotAllowed(field, url, blocked);
-                }
-            }
-            throw new ValidationException("Failed to validate URL: " + url);
+            return new URI(url);
         } catch (URISyntaxException e) {
             throw new ValidationException("Failed to parse URI: " + url);
         }
     }
 
-    private static ValidationException urlNotAllowed(UiField field, String url, BlockedUrlException e) {
-        String fieldName = (field != null) ? field.getName() : "unknown";
-        return new ValidationException(String.format("Field [%s]: the URL you provided '%s' is not allowed. %s",
-                fieldName, url, e.getMessage()));
+    /**
+     * Checks the URLs concurrently, within the configured concurrency and total time limit, then rejects the
+     * submission if any of them failed. URLs not checked when the time limit expires always fail, so the limit
+     * can't be used to have URLs accepted without a check.
+     */
+    private void runUrlChecks(Collection<PendingUrlCheck> checks) {
+        if (checks.isEmpty()) {
+            return;
+        }
+        CatalogueLibProperties.UrlCheckProperties config = properties.getModel().getValidation().getUrl();
+        Map<String, UrlCheckResult> results = new ConcurrentHashMap<>();
+        long start = System.nanoTime();
+        Flux.fromIterable(checks)
+                .flatMap(check -> checkUrl(check).doOnNext(result -> results.put(check.url(), result)),
+                        config.getConcurrency())
+                .then()
+                .timeout(config.getTotalTimeout(), Mono.empty())
+                .block();
+        logger.debug("Checked {} URL(s) in {} ms", checks.size(), (System.nanoTime() - start) / 1_000_000);
+
+        List<UrlCheckResult> ordered = new ArrayList<>();
+        for (PendingUrlCheck check : checks) {
+            ordered.add(results.getOrDefault(check.url(),
+                    new UrlCheckResult(check, UrlCheckOutcome.NOT_CHECKED, null, null)));
+        }
+        evaluate(ordered);
+    }
+
+    /**
+     * Checks the URL's scheme and host form against the address guard, then requests it with HEAD, falling back to
+     * GET for servers that reject HEAD. The HTTP client resolves the host, and the guard checks the resolved
+     * addresses when connecting. The returned result never signals an error.
+     */
+    private Mono<UrlCheckResult> checkUrl(PendingUrlCheck check) {
+        long start = System.nanoTime();
+        return Mono.fromRunnable(() -> urlGuard.checkWithoutResolving(check.uri()))
+                .then(Mono.defer(() -> requestStatus(check.uri())))
+                .map(status -> classify(check, status))
+                .onErrorResume(e -> Mono.just(classify(check, e)))
+                .doOnNext(result -> logger.debug("URL check '{}' -> {} in {} ms", sanitize(check.url()),
+                        result.outcome(), (System.nanoTime() - start) / 1_000_000));
+    }
+
+    /**
+     * Requests the URL with HEAD and, when HEAD gets an answer other than success, a redirect or throttling, with GET
+     * for the first byte: some servers refuse HEAD or answer it differently.
+     */
+    private Mono<HttpStatusCode> requestStatus(URI uri) {
+        return statusRequest.apply(HttpMethod.HEAD, uri)
+                .flatMap(status -> isConclusiveHeadStatus(status)
+                        ? Mono.just(status)
+                        : statusRequest.apply(HttpMethod.GET, uri)
+                                // an empty resource can't satisfy the range but does exist
+                                .map(s -> s == HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE.value() ? HttpStatus.OK.value() : s))
+                .map(HttpStatusCode::valueOf);
+    }
+
+    private static boolean isConclusiveHeadStatus(int status) {
+        return (status >= 200 && status < 400) || status == HttpStatus.TOO_MANY_REQUESTS.value();
+    }
+
+    /**
+     * Sends the request and returns the status of the final response, then closes the connection without reading
+     * the body.
+     */
+    private Mono<Integer> requestStatusLine(HttpMethod method, URI uri) {
+        HttpClient client = method == HttpMethod.GET
+                // only the status is needed, so ask for as little of the body as possible
+                ? urlCheckClient.headers(headers -> headers.set(HttpHeaders.RANGE, "bytes=0-0"))
+                : urlCheckClient;
+        return client.request(io.netty.handler.codec.http.HttpMethod.valueOf(method.name()))
+                .uri(uri)
+                .responseConnection((response, connection) -> Mono.just(response.status().code())
+                        .doFinally(signal -> connection.dispose()))
+                .next();
+    }
+
+    private static UrlCheckResult classify(PendingUrlCheck check, HttpStatusCode status) {
+        if (status.is2xxSuccessful()) {
+            return new UrlCheckResult(check, UrlCheckOutcome.OK, status.value(), null);
+        }
+        if (isUnavailableStatus(status)) {
+            return new UrlCheckResult(check, UrlCheckOutcome.UNAVAILABLE, status.value(),
+                    "responded with " + status.value());
+        }
+        return new UrlCheckResult(check, UrlCheckOutcome.INVALID_STATUS, status.value(), null);
+    }
+
+    /**
+     * Classifies a failed request. A refusal by the address guard is checked first, so no other cause found in
+     * the chain can turn it into a lenient outcome.
+     */
+    private static UrlCheckResult classify(PendingUrlCheck check, Throwable error) {
+        BlockedUrlException blocked = findCause(error, BlockedUrlException.class);
+        if (blocked != null) {
+            return new UrlCheckResult(check, UrlCheckOutcome.BLOCKED, null, blocked.getMessage());
+        }
+        if (isUnknownHost(error)) {
+            return new UrlCheckResult(check, UrlCheckOutcome.UNKNOWN_HOST, null, null);
+        }
+        if (isUnavailable(error)) {
+            return new UrlCheckResult(check, UrlCheckOutcome.UNAVAILABLE, null, error.getMessage());
+        }
+        logger.debug("URL check '{}' failed", sanitize(check.url()), error);
+        return new UrlCheckResult(check, UrlCheckOutcome.ERROR, null, null);
+    }
+
+    /**
+     * Whether the request failed because its host does not exist. A DNS lookup that timed out says nothing
+     * about the host, so it doesn't count.
+     */
+    static boolean isUnknownHost(Throwable error) {
+        return findCause(error, UnknownHostException.class) != null
+                && findCause(error, DnsNameResolverTimeoutException.class) == null;
+    }
+
+    /**
+     * Failures that say the remote end could not be reached or did not answer in time, not that the requested URL
+     * or value is wrong. {@link SocketException} covers refused connections, connect timeouts, unreachable hosts
+     * and, with the NIO transport, reset connections.
+     */
+    private static final List<Class<? extends Throwable>> UNAVAILABLE_CAUSES = List.of(
+            SocketException.class,
+            io.netty.handler.timeout.TimeoutException.class,
+            TimeoutException.class,
+            PrematureCloseException.class,
+            DnsNameResolverTimeoutException.class);
+
+    /**
+     * Whether the request failed because the remote end was unavailable: a timeout (including a TLS handshake
+     * that timed out), a refused, reset or prematurely closed connection, or a DNS lookup that timed out. A
+     * refusal by the address guard, an unknown host, a failed TLS handshake and any other failure are not
+     * unavailability.
+     */
+    static boolean isUnavailable(Throwable error) {
+        if (findCause(error, BlockedUrlException.class) != null || isUnknownHost(error)) {
+            return false;
+        }
+        // a handshake timeout is an SSLException too, so it is checked first
+        if (findCause(error, SslHandshakeTimeoutException.class) != null) {
+            return true;
+        }
+        if (findCause(error, SSLException.class) != null) {
+            return false;
+        }
+        return UNAVAILABLE_CAUSES.stream().anyMatch(type -> findCause(error, type) != null) || isConnectionReset(error);
+    }
+
+    /**
+     * Whether the cause chain holds a reset or broken connection. The native epoll transport reports these as a
+     * plain {@link IOException} that only its message identifies.
+     */
+    private static boolean isConnectionReset(Throwable error) {
+        Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Throwable cause = error; cause != null && seen.add(cause); cause = cause.getCause()) {
+            if (cause instanceof IOException && cause.getMessage() != null
+                    && (cause.getMessage().contains("Connection reset by peer") || cause.getMessage().contains("Broken pipe"))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Server errors, request timeouts and throttling describe the state of the remote service, not whether the
+     * requested URL or value is wrong.
+     */
+    private static boolean isUnavailableStatus(HttpStatusCode status) {
+        return status.is5xxServerError()
+                || status.isSameCodeAs(HttpStatus.REQUEST_TIMEOUT)
+                || status.isSameCodeAs(HttpStatus.TOO_MANY_REQUESTS);
+    }
+
+    /**
+     * Throws a {@link ValidationException} listing every failed check, in the given order. Unavailable URLs fail
+     * only when {@code url.on-unavailable} is {@code reject}; otherwise they are logged and accepted.
+     */
+    private void evaluate(List<UrlCheckResult> results) {
+        boolean acceptUnavailable = properties.getModel().getValidation().getUrl().getOnUnavailable()
+                == CatalogueLibProperties.OnUnavailable.ACCEPT;
+        List<UrlCheckResult> failed = new ArrayList<>();
+        for (UrlCheckResult result : results) {
+            if (result.outcome() == UrlCheckOutcome.OK) {
+                continue;
+            }
+            if (result.outcome() == UrlCheckOutcome.UNAVAILABLE && acceptUnavailable) {
+                logger.warn("URL '{}' is unavailable ({}); accepting it without a check",
+                        sanitize(result.check().url()), sanitize(result.detail()));
+                continue;
+            }
+            failed.add(result);
+        }
+        if (failed.size() == 1) {
+            throw invalidUrl(failed.getFirst());
+        }
+        if (!failed.isEmpty()) {
+            StringJoiner message = new StringJoiner("; ", failed.size() + " URLs failed validation: ", "");
+            failed.forEach(result -> message.add(message(result)));
+            throw new ValidationException(message.toString(), failed.stream().map(ModelResponseValidator::invalidUrlOf).toList());
+        }
+    }
+
+    private static ValidationException invalidUrl(UrlCheckResult result) {
+        return new ValidationException(message(result), List.of(invalidUrlOf(result)));
+    }
+
+    private static String message(UrlCheckResult result) {
+        String field = fieldName(result.check().field());
+        String url = result.check().url();
+        return switch (result.outcome()) {
+            case BLOCKED -> String.format("Field [%s]: the URL you provided '%s' is not allowed. %s",
+                    field, url, result.detail());
+            case INVALID_STATUS -> String.format("Field [%s]: the URL you provided '%s' responded with error code: %d",
+                    field, url, result.status());
+            case UNKNOWN_HOST -> String.format("Field [%s]: the host of the URL you provided '%s' does not exist",
+                    field, url);
+            case UNAVAILABLE -> String.format("Field [%s]: the URL you provided '%s' could not be reached",
+                    field, url);
+            case NOT_CHECKED -> String.format("Field [%s]: the URL you provided '%s' could not be checked in time",
+                    field, url);
+            case ERROR, OK -> String.format("Field [%s]: failed to validate URL '%s'", field, url);
+        };
+    }
+
+    private static ValidationException.InvalidUrl invalidUrlOf(UrlCheckResult result) {
+        ValidationException.Reason reason = switch (result.outcome()) {
+            case BLOCKED -> ValidationException.Reason.NOT_ALLOWED;
+            case INVALID_STATUS -> ValidationException.Reason.STATUS;
+            case UNKNOWN_HOST -> ValidationException.Reason.UNKNOWN_HOST;
+            case UNAVAILABLE -> ValidationException.Reason.UNAVAILABLE;
+            case NOT_CHECKED -> ValidationException.Reason.TIMEOUT;
+            case ERROR, OK -> ValidationException.Reason.ERROR;
+        };
+        Integer status = result.outcome() == UrlCheckOutcome.INVALID_STATUS
+                || result.outcome() == UrlCheckOutcome.UNAVAILABLE ? result.status() : null;
+        return new ValidationException.InvalidUrl(fieldName(result.check().field()), result.check().url(), reason, status);
+    }
+
+    private static String fieldName(UiField field) {
+        return field != null ? field.getName() : "unknown";
+    }
+
+    /**
+     * Returns the first throwable of the given type in the cause chain, stopping at a cycle.
+     */
+    private static <E extends Throwable> E findCause(Throwable error, Class<E> type) {
+        Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Throwable cause = error; cause != null && seen.add(cause); cause = cause.getCause()) {
+            if (type.isInstance(cause)) {
+                return type.cast(cause);
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Replaces control characters, so a submitted value can't forge log lines.
+     */
+    private static String sanitize(String value) {
+        return value == null ? null : value.replaceAll("\\p{Cntrl}", "_");
     }
 
     private void validateVocabulary(Object value, UiField field, Deque<String> path, Object obj) {
@@ -795,7 +1117,8 @@ public class ModelResponseValidator implements ResourceValidator {
             FieldIdNameValue fieldIdNameValue = field.getForm().getDependsOn();
             if (fieldIdNameValue != null) {
                 String dependsOnFieldName = field.getForm().getDependsOn().getName();
-                List<UiField> fields = modelService.getAllFields(currentModel.get());
+                ValidationContext ctx = context.get();
+                List<UiField> fields = modelService.getAllFields(ctx != null ? ctx.model : null);
                 for (UiField uiField : fields) {
                     //TODO: check fields for dependsOn too
                     List<UiField> subfields = uiField.getSubFields();
@@ -819,35 +1142,49 @@ public class ModelResponseValidator implements ResourceValidator {
             }
 
             URI uriToCall = vocabularyLookupUri(vocabProps, stringValue, dependedOn, path);
+            // only vocabularies with an absolute URL may be skipped while unavailable; lookups resolved against
+            // the base url always fail when they can't be completed
+            boolean acceptUnavailable = vocabProps.getUrl() != null && vocabProps.getUrl().isAbsolute()
+                    && properties.getModel().getValidation().getVocabulary().getOnUnavailable()
+                    == CatalogueLibProperties.OnUnavailable.ACCEPT;
+            HttpStatusCode statusCode;
             try {
-                ClientResponse response = vocabularyClient.get()
+                statusCode = vocabularyClient.get()
                         .uri(uriToCall)
-                        .exchangeToMono(Mono::just)
+                        .exchangeToMono(response -> Mono.just(response.statusCode()))
                         .block();
-
-                if (response == null) {
-                    throw new ValidationException(
-                            String.format("Field '%s' is invalid. Vocabulary validation received no response for value '%s'", prettyPrintPath(path), stringValue)
-                    );
-                }
-
-                HttpStatusCode statusCode = response.statusCode();
-                if (statusCode.isSameCodeAs(HttpStatus.OK)) {
+            } catch (WebClientRequestException e) {
+                if (acceptUnavailable && isUnavailable(e)) {
+                    logger.warn("Vocabulary '{}' is unreachable ({}); accepting value '{}' without a check",
+                            vocabProps.getUrl(), e.getMessage(), sanitize(stringValue));
                     return;
-                } else if (statusCode.isSameCodeAs(HttpStatus.NOT_FOUND)) {
-                    throw new ValidationException(
-                            String.format("Field '%s' is invalid. Vocabulary value '%s' was not found (404)", prettyPrintPath(path), stringValue)
-                    );
-                } else {
-                    throw new ValidationException(
-                            String.format("Field '%s' is invalid. Vocabulary validation failed for value '%s' with status %d", prettyPrintPath(path), stringValue, statusCode.value())
-                    );
                 }
-            } catch (WebClientResponseException | WebClientRequestException e) {
                 throw new ValidationException(
                         String.format("Field '%s' is invalid. Vocabulary service is unreachable for value '%s'", prettyPrintPath(path), stringValue)
                 );
             }
+
+            if (statusCode == null) {
+                throw new ValidationException(
+                        String.format("Field '%s' is invalid. Vocabulary validation received no response for value '%s'", prettyPrintPath(path), stringValue)
+                );
+            }
+            if (statusCode.isSameCodeAs(HttpStatus.OK)) {
+                return;
+            }
+            if (statusCode.isSameCodeAs(HttpStatus.NOT_FOUND)) {
+                throw new ValidationException(
+                        String.format("Field '%s' is invalid. Vocabulary value '%s' was not found (404)", prettyPrintPath(path), stringValue)
+                );
+            }
+            if (acceptUnavailable && isUnavailableStatus(statusCode)) {
+                logger.warn("Vocabulary '{}' responded with {}; accepting value '{}' without a check",
+                        vocabProps.getUrl(), statusCode.value(), sanitize(stringValue));
+                return;
+            }
+            throw new ValidationException(
+                    String.format("Field '%s' is invalid. Vocabulary validation failed for value '%s' with status %d", prettyPrintPath(path), stringValue, statusCode.value())
+            );
         }
     }
 

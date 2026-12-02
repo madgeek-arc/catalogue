@@ -22,7 +22,9 @@ import jakarta.validation.ConstraintValidator;
 import jakarta.validation.ConstraintValidatorContext;
 import jakarta.validation.Payload;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Positive;
+import jakarta.validation.constraints.PositiveOrZero;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.http.HttpHeaders;
 import org.springframework.util.unit.DataSize;
@@ -250,12 +252,40 @@ public class CatalogueLibProperties {
          */
         private boolean allowPrivateAddresses = false;
 
+        /**
+         * Reachability checks of URL fields with strict validation.
+         */
+        @Valid
+        private UrlCheckProperties url = new UrlCheckProperties();
+
+        /**
+         * Lookups of vocabulary values.
+         */
+        @Valid
+        private VocabularyCheckProperties vocabulary = new VocabularyCheckProperties();
+
         public boolean isAllowPrivateAddresses() {
             return allowPrivateAddresses;
         }
 
         public void setAllowPrivateAddresses(boolean allowPrivateAddresses) {
             this.allowPrivateAddresses = allowPrivateAddresses;
+        }
+
+        public UrlCheckProperties getUrl() {
+            return url;
+        }
+
+        public void setUrl(UrlCheckProperties url) {
+            this.url = url;
+        }
+
+        public VocabularyCheckProperties getVocabulary() {
+            return vocabulary;
+        }
+
+        public void setVocabulary(VocabularyCheckProperties vocabulary) {
+            this.vocabulary = vocabulary;
         }
 
         public boolean isEnabled() {
@@ -272,6 +302,133 @@ public class CatalogueLibProperties {
 
         public void setBaseUrl(String baseUrl) {
             this.baseUrl = baseUrl;
+        }
+    }
+
+    /**
+     * What a check does with a value it could not verify because the remote end was unavailable: it timed out,
+     * refused or reset the connection, could not be resolved by a DNS timeout, or answered 5xx, 408 or 429.
+     * A URL pointing to a non-public address is rejected regardless.
+     */
+    public enum OnUnavailable {
+        /** Fail validation of the value. */
+        REJECT,
+        /** Accept the value without verifying it, logging a warning. */
+        ACCEPT
+    }
+
+    public static class UrlCheckProperties {
+
+        /**
+         * Timeout for connecting to a checked URL.
+         */
+        private Duration connectTimeout = Duration.ofSeconds(3);
+
+        /**
+         * Timeout for receiving the response of a checked URL.
+         */
+        private Duration responseTimeout = Duration.ofSeconds(5);
+
+        /**
+         * Maximum number of URLs of one submission checked at the same time.
+         */
+        @Positive
+        private int concurrency = 8;
+
+        /**
+         * Time limit for checking all URLs of one submission, including resolving their hosts. URLs still
+         * unchecked when it expires fail validation, whatever {@code on-unavailable} says.
+         */
+        private Duration totalTimeout = Duration.ofSeconds(30);
+
+        /**
+         * Maximum number of redirects followed while checking one URL; a longer chain fails the URL.
+         */
+        @PositiveOrZero
+        private int maxRedirects = 5;
+
+        /**
+         * What to do with a URL whose host is unavailable.
+         */
+        private OnUnavailable onUnavailable = OnUnavailable.REJECT;
+
+        /**
+         * {@code User-Agent} header of URL check requests. Some sites refuse requests without a recognisable one.
+         */
+        @NotBlank
+        private String userAgent = "Mozilla/5.0 (compatible; CatalogueLinkChecker)";
+
+        public Duration getConnectTimeout() {
+            return connectTimeout;
+        }
+
+        public void setConnectTimeout(Duration connectTimeout) {
+            this.connectTimeout = connectTimeout;
+        }
+
+        public Duration getResponseTimeout() {
+            return responseTimeout;
+        }
+
+        public void setResponseTimeout(Duration responseTimeout) {
+            this.responseTimeout = responseTimeout;
+        }
+
+        public int getConcurrency() {
+            return concurrency;
+        }
+
+        public void setConcurrency(int concurrency) {
+            this.concurrency = concurrency;
+        }
+
+        public Duration getTotalTimeout() {
+            return totalTimeout;
+        }
+
+        public void setTotalTimeout(Duration totalTimeout) {
+            this.totalTimeout = totalTimeout;
+        }
+
+        public int getMaxRedirects() {
+            return maxRedirects;
+        }
+
+        public void setMaxRedirects(int maxRedirects) {
+            this.maxRedirects = maxRedirects;
+        }
+
+        public OnUnavailable getOnUnavailable() {
+            return onUnavailable;
+        }
+
+        public void setOnUnavailable(OnUnavailable onUnavailable) {
+            this.onUnavailable = onUnavailable;
+        }
+
+        public String getUserAgent() {
+            return userAgent;
+        }
+
+        public void setUserAgent(String userAgent) {
+            this.userAgent = userAgent;
+        }
+    }
+
+    public static class VocabularyCheckProperties {
+
+        /**
+         * What to do with a value whose vocabulary is unavailable. Applies only to vocabularies with an absolute
+         * URL; a lookup resolved against the base url always fails validation when it cannot be completed.
+         */
+        private OnUnavailable onUnavailable = OnUnavailable.REJECT;
+
+        public OnUnavailable getOnUnavailable() {
+            return onUnavailable;
+        }
+
+        public void setOnUnavailable(OnUnavailable onUnavailable) {
+            this.onUnavailable = onUnavailable;
         }
     }
 
