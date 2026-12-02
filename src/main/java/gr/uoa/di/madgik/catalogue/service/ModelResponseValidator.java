@@ -37,7 +37,10 @@ import org.springframework.web.util.UriComponentsBuilder;
 import org.springframework.web.util.UriUtils;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import io.netty.handler.ssl.SslHandshakeTimeoutException;
 import io.netty.resolver.dns.DnsNameResolverTimeoutException;
+import reactor.netty.http.client.PrematureCloseException;
+import javax.net.ssl.SSLException;
 import gr.uoa.di.madgik.catalogue.http.BlockedUrlException;
 import gr.uoa.di.madgik.catalogue.http.PublicAddressGuard;
 import reactor.netty.http.client.HttpClientRequest;
@@ -50,6 +53,7 @@ import tools.jackson.core.type.TypeReference;
 import java.math.BigDecimal;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.net.SocketException;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -917,15 +921,35 @@ public class ModelResponseValidator implements ResourceValidator {
     }
 
     /**
-     * Whether the request failed because the remote end was unavailable: a timeout, a refused or reset
-     * connection, or a DNS lookup that timed out. A refusal by the address guard and an unknown host are not
+     * Failures that say the remote end could not be reached or did not answer in time, not that the requested URL
+     * or value is wrong. {@link SocketException} covers refused and reset connections, connect timeouts and
+     * unreachable hosts.
+     */
+    private static final List<Class<? extends Throwable>> UNAVAILABLE_CAUSES = List.of(
+            SocketException.class,
+            io.netty.handler.timeout.TimeoutException.class,
+            TimeoutException.class,
+            PrematureCloseException.class,
+            DnsNameResolverTimeoutException.class);
+
+    /**
+     * Whether the request failed because the remote end was unavailable: a timeout (including a TLS handshake
+     * that timed out), a refused, reset or prematurely closed connection, or a DNS lookup that timed out. A
+     * refusal by the address guard, an unknown host, a failed TLS handshake and any other failure are not
      * unavailability.
      */
     static boolean isUnavailable(Throwable error) {
         if (findCause(error, BlockedUrlException.class) != null || isUnknownHost(error)) {
             return false;
         }
-        return error instanceof WebClientRequestException || error instanceof TimeoutException;
+        // a handshake timeout is an SSLException too, so it is checked first
+        if (findCause(error, SslHandshakeTimeoutException.class) != null) {
+            return true;
+        }
+        if (findCause(error, SSLException.class) != null) {
+            return false;
+        }
+        return UNAVAILABLE_CAUSES.stream().anyMatch(type -> findCause(error, type) != null);
     }
 
     /**

@@ -8,10 +8,10 @@ date: 2026-12-01
 
 Two validations depend on another service answering. A URL field with strict validation is checked by
 requesting the submitted URL. A vocabulary field is checked by looking the submitted value up in the
-vocabulary's endpoint. When the request can't be completed (a timeout, a refused or reset connection,
-a DNS lookup that timed out, or a 5xx, 408 or 429 answer), the value can't be verified either way, and
-validation failed. While a referenced service was down, every create and update of a resource that
-referenced it was blocked.
+vocabulary's endpoint. When the request can't be completed (a timeout, a refused, reset or prematurely
+closed connection, a DNS lookup that timed out, or a 5xx, 408 or 429 answer), the value can't be
+verified either way, and validation failed. While a referenced service was down, every create and
+update of a resource that referenced it was blocked.
 
 URL checks reach addresses chosen by whoever submits the resource, and a refusal by the address guard
 ([ADR 0003](0003-outbound-requests-to-submitted-urls-are-address-checked-at-connect-time.md)) also
@@ -44,6 +44,9 @@ verification keep it, and it fits the existing configuration without changes to 
   `accept`. With `accept`, the unverified value is stored and a warning is logged.
 - An address refused by the address guard always fails, whatever the setting.
 - An unknown host, a 404 and any other non-success answer always fail.
+- Only the failures listed above count as unavailable, including a TLS handshake that timed out. A
+  failed TLS handshake (such as an expired or untrusted certificate), a malformed answer and any other
+  failure always fail: they say something about the URL, or can't be told apart from a fault.
 - Only vocabularies with an absolute URL can be accepted unverified. Lookups resolved against the
   configured base URL reach the host application's own endpoints, where a failure is a fault to
   surface.
@@ -65,8 +68,9 @@ verification keep it, and it fits the existing configuration without changes to 
 under both settings), `$BlockedUrlsUnderLenientPolicy` (refused addresses before the request, at
 connect time and on a redirect, under `accept`), `$UnavailableVocabulary` and
 `$FailureClassification` (unknown hosts and DNS timeouts, including an unknown vocabulary host under
-`accept`), and `$StrictUrlChecks`: `unknownHostIsRejectedUnderEitherPolicy` and
-`dnsTimeoutFollowsThePolicy`.
+`accept`, and TLS and protocol failures), and `$StrictUrlChecks`: `unknownHostIsRejectedUnderEitherPolicy`,
+`dnsTimeoutFollowsThePolicy`, `tlsFailureIsAnErrorUnderEitherPolicy` and
+`connectionClosedWithoutAnAnswerFollowsThePolicy`.
 
 ## Pros and Cons of the Options
 

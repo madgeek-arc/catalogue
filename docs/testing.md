@@ -2,7 +2,7 @@
 
 | Class | Test cases | Covers |
 |---|---|---|
-| `service/ModelResponseValidatorTest` | 69 (in `@Nested` classes, so surefire's summary line for the outer class shows 0) | Field-type validation (phone, email, patterns, numbers, dates, vocabularies, nested sections), an integration run against the test model and resource JSON, `dependsOn` lookups using the model of the current validation, URL fields pointing to non-public addresses (before the request, and at connect time for IP addresses and host names), encoding of vocabulary lookup URLs, same-origin redirect check; against a local server: strict URL statuses, HEAD→GET fallback, timeouts, refused connections, unknown hosts and DNS timeouts (through a stub resolver) under both `on-unavailable` settings, redirect limit, concurrent and de-duplicated checks, the total time limit (including host resolution) enforced under both settings, every failed URL reported, non-public addresses rejected under the lenient setting, unavailable vocabularies, vocabulary values sent encoded, classification of unknown hosts, DNS timeouts and guard refusals |
+| `service/ModelResponseValidatorTest` | 73 (in `@Nested` classes, so surefire's summary line for the outer class shows 0) | Field-type validation (phone, email, patterns, numbers, dates, vocabularies, nested sections), an integration run against the test model and resource JSON, `dependsOn` lookups using the model of the current validation, URL fields pointing to non-public addresses (before the request, and at connect time for IP addresses and host names), encoding of vocabulary lookup URLs, same-origin redirect check; against a local server: strict URL statuses, HEAD→GET fallback, timeouts, refused and closed connections, unknown hosts and DNS timeouts (through a stub resolver) and TLS failures under both `on-unavailable` settings, redirect limit, concurrent and de-duplicated checks, the total time limit (including host resolution) enforced under both settings, every failed URL reported, non-public addresses rejected under the lenient setting, unavailable vocabularies, vocabulary values sent encoded, classification of unknown hosts, DNS timeouts, guard refusals, timeouts, closed connections, TLS and protocol failures |
 | `service/ModelResourceTypeMapperTest` | 31 | Deriving registry resource types and index fields from models |
 | `service/DefaultDataRequestServiceTest` | 14 | Non-public targets, non-GET methods, request bodies and hosts outside the allowlist refused before sending, a non-public address reached at connect time (DNS rebinding) refused with 400, header allowlist, parameter expansion and JSONPath extraction against a local server, no redirect following, response timeout, upstream 5xx and oversized responses as 502 |
 | `http/PublicAddressGuardTest` | 56 | Address classification (including IPv6 transition and reserved ranges), non-canonical numeric hosts, blocked schemes and hosts, opt-out, the pre-request check without a DNS lookup |
@@ -25,7 +25,7 @@ mvn test
 mvn test -Dtest='ModelResponseValidatorTest*'
 ```
 
-Result on `version/10.0.0`: 216 tests, 0 failures. No external services are needed.
+Result on `version/10.0.0`: 220 tests, 0 failures. No external services are needed.
 
 ## Not covered
 

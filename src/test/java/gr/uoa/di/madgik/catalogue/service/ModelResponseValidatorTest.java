@@ -43,6 +43,12 @@ import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
+import java.net.SocketException;
+import javax.net.ssl.SSLHandshakeException;
+import io.netty.handler.codec.DecoderException;
+import io.netty.handler.ssl.SslHandshakeTimeoutException;
+import io.netty.handler.timeout.ReadTimeoutException;
+import reactor.netty.http.client.PrematureCloseException;
 import java.util.function.UnaryOperator;
 import java.util.concurrent.TimeUnit;
 import io.netty.resolver.AddressResolver;
@@ -973,6 +979,43 @@ class ModelResponseValidatorTest {
         }
 
         @Test
+        void tlsFailureIsAnErrorUnderEitherPolicy() throws Exception {
+            HttpServer server = startServer(status(200));
+            try {
+                // the server speaks plain HTTP, so the TLS handshake fails
+                String url = "https://127.0.0.1:" + server.getAddress().getPort() + "/";
+                for (CatalogueLibProperties.OnUnavailable policy : CatalogueLibProperties.OnUnavailable.values()) {
+                    ValidationException e = assertThrows(ValidationException.class,
+                            () -> realValidator(onUnavailable(policy)).validateUrl(field, url));
+                    assertEquals(ValidationException.Reason.ERROR, e.getInvalidUrls().getFirst().reason(), policy.name());
+                }
+            } finally {
+                server.stop(0);
+            }
+        }
+
+        @Test
+        void connectionClosedWithoutAnAnswerFollowsThePolicy() throws Exception {
+            try (ServerSocket socket = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+                Thread.ofVirtual().start(() -> {
+                    while (!socket.isClosed()) {
+                        try {
+                            socket.accept().close();
+                        } catch (IOException e) {
+                            return;
+                        }
+                    }
+                });
+                String url = "http://127.0.0.1:" + socket.getLocalPort() + "/";
+                ValidationException e = assertThrows(ValidationException.class,
+                        () -> realValidator(onUnavailable(CatalogueLibProperties.OnUnavailable.REJECT)).validateUrl(field, url));
+                assertEquals(ValidationException.Reason.UNAVAILABLE, e.getInvalidUrls().getFirst().reason());
+                assertDoesNotThrow(
+                        () -> realValidator(onUnavailable(CatalogueLibProperties.OnUnavailable.ACCEPT)).validateUrl(field, url));
+            }
+        }
+
+        @Test
         void resolvingHostsCountsTowardsTheTotalTimeout() {
             stubModel(strictUrlField("first"), strictUrlField("second"));
             ModelResponseValidator validator = realValidator(onUnavailable(CatalogueLibProperties.OnUnavailable.ACCEPT)
@@ -1217,6 +1260,24 @@ class ModelResponseValidatorTest {
         @Test
         void refusedConnectionIsUnavailable() {
             assertTrue(ModelResponseValidator.isUnavailable(requestFailure(new ConnectException("Connection refused"))));
+        }
+
+        @Test
+        void timeoutsAndClosedConnectionsAreUnavailable() {
+            assertTrue(ModelResponseValidator.isUnavailable(requestFailure(ReadTimeoutException.INSTANCE)));
+            assertTrue(ModelResponseValidator.isUnavailable(requestFailure(new SocketException("Connection reset"))));
+            assertTrue(ModelResponseValidator.isUnavailable(requestFailure(PrematureCloseException.TEST_EXCEPTION)));
+            assertTrue(ModelResponseValidator.isUnavailable(
+                    requestFailure(new SslHandshakeTimeoutException("handshake timed out after 3000ms"))));
+        }
+
+        @Test
+        void tlsAndProtocolFailuresAreNotUnavailable() {
+            assertFalse(ModelResponseValidator.isUnavailable(
+                    requestFailure(new SSLHandshakeException("PKIX path building failed"))));
+            assertFalse(ModelResponseValidator.isUnavailable(requestFailure(new DecoderException("invalid version format"))));
+            assertFalse(ModelResponseValidator.isUnavailable(
+                    requestFailure(new IllegalStateException("Pending acquire queue has reached its maximum size"))));
         }
 
         @Test

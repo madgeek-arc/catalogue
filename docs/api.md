@@ -60,4 +60,5 @@ problem detail carries every failed URL, in field order, in an `invalidUrls` pro
 `status` (non-success answer, too many redirects, or a redirect to a non-public address, with the 3xx
 code), `unknown-host`, `unavailable` (only when `catalogue-lib.model.validation.url.on-unavailable`
 is `reject`), `timeout` (not checked within `catalogue-lib.model.validation.url.total-timeout`) and
-`error`. `status` is present for `status` and for `unavailable` answers.
+`error` (any other failure, such as a failed TLS handshake or a malformed answer). `status` is present
+for `status` and for `unavailable` answers.
