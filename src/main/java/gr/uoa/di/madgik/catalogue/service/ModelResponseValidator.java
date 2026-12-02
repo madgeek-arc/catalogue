@@ -142,6 +142,20 @@ public class ModelResponseValidator implements ResourceValidator {
                            ObjectMapper objectMapper,
                            PublicAddressGuard urlGuard,
                            UnaryOperator<HttpClient> urlClientCustomizer) {
+        this(modelService, properties, objectMapper, urlGuard, urlClientCustomizer, UnaryOperator.identity());
+    }
+
+    /**
+     * @param urlClientCustomizer     applied to the HTTP client of URL checks before the timeouts, the redirect
+     *                                policy and the address guard
+     * @param statusRequestDecorator  wraps the function that requests a URL with a method and returns its status
+     */
+    ModelResponseValidator(ModelService modelService,
+                           CatalogueLibProperties properties,
+                           ObjectMapper objectMapper,
+                           PublicAddressGuard urlGuard,
+                           UnaryOperator<HttpClient> urlClientCustomizer,
+                           UnaryOperator<BiFunction<HttpMethod, URI, Mono<Integer>>> statusRequestDecorator) {
         this.modelService = modelService;
         this.properties = properties;
         this.objectMapper = objectMapper;
@@ -159,7 +173,7 @@ public class ModelResponseValidator implements ResourceValidator {
                 .headers(headers -> headers
                         .set(HttpHeaders.USER_AGENT, urlChecks.getUserAgent())
                         .set(HttpHeaders.ACCEPT, "*/*")));
-        this.statusRequest = this::requestStatusLine;
+        this.statusRequest = statusRequestDecorator.apply(this::requestStatusLine);
         // Vocabulary hosts come from the model or catalogue-lib.model.validation.base-url, not from submitted values,
         // and may be private. Redirects are followed within the same origin, or to URLs the guard allows.
         this.vocabularyClient = WebClient.builder()

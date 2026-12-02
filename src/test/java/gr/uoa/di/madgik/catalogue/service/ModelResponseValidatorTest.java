@@ -112,15 +112,16 @@ class ModelResponseValidatorTest {
         // HTTP is mocked below; skip DNS resolution of the fictitious hosts used by the test data
         properties.getModel().getValidation().setAllowPrivateAddresses(true);
 
-        validator = new ModelResponseValidator(modelService, properties, objectMapper);
-
-        // Every URL check and vocabulary lookup gets HTTP 200, avoiding real network calls.
+        // Every URL check gets HTTP 200, avoiding real network calls.
         BiFunction<HttpMethod, URI, Mono<Integer>> ok = (method, uri) -> Mono.just(200);
+        validator = new ModelResponseValidator(modelService, properties, objectMapper,
+                new PublicAddressGuard(true), UnaryOperator.identity(), request -> ok);
+
+        // Every vocabulary lookup gets HTTP 200.
         WebClient mockWebClient = mock(WebClient.class, RETURNS_DEEP_STUBS);
         WebClient.RequestHeadersSpec<?> getSpec = mockWebClient.get().uri(any(URI.class));
         lenient().doReturn(Mono.just(HttpStatus.OK)).when(getSpec).exchangeToMono(any());
 
-        ReflectionTestUtils.setField(validator, "statusRequest", ok);
         ReflectionTestUtils.setField(validator, "vocabularyClient", mockWebClient);
     }
 

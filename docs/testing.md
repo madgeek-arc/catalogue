@@ -29,22 +29,31 @@ Result on `version/10.0.0`: 226 tests, 0 failures. No external services are need
 
 ## Stress test
 
-`service/ModelResponseValidatorStressTest` (3 tests, about 7 s) is tagged `stress` and left out of the
-default build:
+`service/ModelResponseValidatorStressTest` (3 tests, about 10 s) is tagged `stress` and left out of the
+default build. Run it with the `stress` profile:
 
 ```bash
-mvn test -Dtest=ModelResponseValidatorStressTest -Dgroups=stress -DexcludedGroups=
+mvn test -Pstress
 ```
 
-It runs strict URL checks against local servers that answer late, never answer, refuse HEAD (405, 501,
-403), stream an endless body, redirect in a loop, refuse or drop connections, or answer 404, 410, 403,
-429 and 5xx. It checks:
+Without the profile, `-Dtest=ModelResponseValidatorStressTest` runs 0 tests and still reports success.
+IntelliJ's own test runner ignores the tag, so running all tests there includes it.
 
-- the reason reported for every URL of a 120-URL submission, under both `on-unavailable` settings;
-- that a submission whose checks outlast `total-timeout` fails every URL as `timeout` within the budget;
+It runs strict URL checks against local servers that answer late, never answer, refuse HEAD (405, 501,
+403), stream an endless body, redirect in a loop, refuse, drop or reset connections, or answer 404, 410,
+403, 429 and 5xx. A warm-up submission runs first, so a cold start doesn't count against the timeouts.
+It checks:
+
+- the reason reported for every URL of a 126-URL submission, under both `on-unavailable` settings;
+- the requests the server receives for each URL: HEAD only for successes, throttling and errors, HEAD then
+  a GET for the first byte otherwise, and six HEADs for a redirect loop with `max-redirects` 5;
+- that a submission whose checks outlast `total-timeout` fails every URL as `timeout` within the budget,
+  cancels its requests and closes their connections;
 - 16 submissions at once through one validator, each with its own correct result;
-- at most `concurrency` requests in flight per submission, counted on the client;
-- that every endless body is abandoned rather than read.
+- at most `concurrency` requests in flight per submission. These are logical requests counted on the
+  client; a closed socket can outlive its request briefly;
+- that every endless body is abandoned within a second, after less than 8 MB;
+- that no client connection stays open after each test.
 
 There is no limit across submissions: 16 submissions at once reach 16 × 8 requests in flight.
 
