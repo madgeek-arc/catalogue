@@ -57,12 +57,10 @@ redirect hops, while keeping the descriptive early refusal.
 
 ### Confirmation
 
-`PublicAddressGuardTest`;
-`DefaultDataRequestServiceTest#privateAddressReachedAfterThePreRequestCheckIsRefusedWith400WithoutBeingSent`
-and `#redirectsAreNotFollowed`;
-`ModelResponseValidatorTest$UrlAddressGuard#privateAddressReachedAfterThePreRequestCheckIsRejectedWithoutBeingFetched`.
-New HTTP clients for submitted URLs must be built with `PublicAddressGuard#applyTo`; reviewers check
-this.
+`PublicAddressGuardTest` and `PublicAddressSelectorTest` check the address classification and the
+connect-time refusal. `DefaultDataRequestServiceTest` and `ModelResponseValidatorTest` check that an
+address refused at connect time is never fetched, and that data requests don't follow redirects. New
+HTTP clients for submitted URLs must be built with `PublicAddressGuard#applyTo`; reviewers check this.
 
 ## Pros and Cons of the Options
 

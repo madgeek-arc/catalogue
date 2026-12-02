@@ -56,11 +56,9 @@ do, with a change small enough for 10.0.0.
 
 ### Confirmation
 
-`CatalogueConfigurationTest#dataRequestEndpointIsOffUnlessEnabled`, and in
-`DefaultDataRequestServiceTest`: `nonGetRequestIsRejectedWithoutBeingSent`,
-`requestWithBodyIsRejectedWithoutBeingSent`, `missingMethodMeansGet`, `onlyAllowedHeadersAreForwarded`,
-`hostOutsideAllowlistIsRejectedWithoutBeingSent`, `upstreamServerErrorBecomesBadGateway` and
-`responseLargerThanTheLimitBecomesBadGateway`.
+`CatalogueConfigurationTest` checks that the endpoint is off unless enabled.
+`DefaultDataRequestServiceTest` checks the method, body, header and host restrictions and the
+responses mapped to 502.
 
 ## Pros and Cons of the Options
 

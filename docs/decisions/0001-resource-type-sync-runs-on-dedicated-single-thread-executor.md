@@ -61,9 +61,9 @@ responsive and applies updates in order without affecting the host's executors.
 
 ### Confirmation
 
-`CatalogueConfigurationTest#keepsTheApplicationTaskExecutor`,
-`#resourceTypeSyncExecutorIsSingleThreadedByDefault` and `#resourceTypeSyncExecutorIsConfigurable`,
-and `DefaultModelServiceTest#updateReturnsBeforeTheMappedResourceTypeIsUpdated`.
+`CatalogueConfigurationTest` checks that the host keeps its `applicationTaskExecutor` and that the
+executor is single-threaded by default and configurable. `DefaultModelServiceTest` checks that a model
+update returns before its resource type is updated.
 
 ## Pros and Cons of the Options
 
