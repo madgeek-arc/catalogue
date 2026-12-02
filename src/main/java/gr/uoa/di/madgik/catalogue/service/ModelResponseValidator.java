@@ -462,7 +462,7 @@ public class ModelResponseValidator implements ResourceValidator {
 
         for (UiField field : fields) {
             boolean fieldEmpty = true;
-            path.push(field.getLabel().getText());
+            path.push(fieldDisplayName(field));
             Object value = null;
             if (object instanceof LinkedHashMap<?, ?> map) {
                 value = map.get(field.getName());
@@ -524,6 +524,18 @@ public class ModelResponseValidator implements ResourceValidator {
                 ctx.scopes.pop();
             }
         }
+    }
+
+    /**
+     * The name under which a field appears in validation error paths. Fields such as the checkboxes of a composite
+     * field have no label text (it is kept in their type properties), and a {@link Deque} rejects null elements.
+     */
+    private static String fieldDisplayName(UiField field) {
+        String text = field.getLabel() != null ? field.getLabel().getText() : null;
+        if (text != null && !text.isBlank()) {
+            return text;
+        }
+        return field.getName() != null ? field.getName() : field.getId();
     }
 
     private Object getFieldValue(Object object, UiField field) throws NoSuchFieldException, IllegalAccessException {
@@ -1346,8 +1358,7 @@ public class ModelResponseValidator implements ResourceValidator {
                         "Field '%s' is invalid. Its vocabulary depends on '%s', which is not a single field of the model",
                         prettyPrintPath(path), source));
             }
-            String label = location.field().getLabel() != null && location.field().getLabel().getText() != null
-                    ? location.field().getLabel().getText() : source;
+            String label = fieldDisplayName(location.field());
             List<Object> found = fieldValues(ctx, location);
             if (found.size() > 1) {
                 throw new ValidationException(String.format(

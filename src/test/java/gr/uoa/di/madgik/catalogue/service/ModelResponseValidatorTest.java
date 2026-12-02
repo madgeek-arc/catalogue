@@ -458,6 +458,12 @@ class ModelResponseValidatorTest {
      * The label is set to the name so path messages are readable.
      * subFields is set to an empty list so validateFields skips composite logic.
      */
+    private static Form optionalForm() {
+        Form form = new Form();
+        form.setMandatory(false);
+        return form;
+    }
+
     private UiField buildField(String name, FieldType type, TypeProperties properties) {
         TypeInfo typeInfo = new TypeInfo();
         typeInfo.setType(type);
@@ -1168,6 +1174,21 @@ class ModelResponseValidatorTest {
             UiField field = composite("scientificDomains", "Scientific Domains", mandatory, domain, subdomain);
             stubModel(field);
             return field;
+        }
+
+        @Test
+        void subFieldsWithoutLabel_doNotBreakValidation() {
+            UiField checkbox = buildField("football", FieldType.checkbox, new CustomProperties());
+            checkbox.setLabel(new StyledString()); // the builder keeps the label of a checkbox in its type properties, the label text is null
+            checkbox.setForm(optionalForm());
+            UiField composite = buildField("sport", FieldType.composite, new CustomProperties());
+            composite.setForm(optionalForm());
+            composite.setSubFields(List.of(checkbox));
+            stubSingleFieldModel(composite);
+
+            LinkedHashMap<String, Object> sport = new LinkedHashMap<>();
+            sport.put("football", true);
+            assertDoesNotThrow(() -> validator.validate(resource("sport", sport), "test"));
         }
 
         @Test
