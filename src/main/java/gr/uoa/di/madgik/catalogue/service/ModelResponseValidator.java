@@ -29,6 +29,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.client.reactive.ReactorClientHttpConnector;
 import org.springframework.web.reactive.function.client.WebClient;
@@ -45,6 +46,7 @@ import gr.uoa.di.madgik.catalogue.http.BlockedUrlException;
 import gr.uoa.di.madgik.catalogue.http.PublicAddressGuard;
 import reactor.netty.http.client.HttpClientRequest;
 import reactor.netty.http.client.HttpClientResponse;
+import reactor.netty.http.Http11SslContextSpec;
 import reactor.netty.http.client.HttpClient;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.ObjectMapper;
@@ -65,6 +67,7 @@ import java.time.format.DateTimeParseException;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeoutException;
+import java.util.function.BiFunction;
 import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
@@ -108,7 +111,11 @@ public class ModelResponseValidator implements ResourceValidator {
     }
 
     private final PublicAddressGuard urlGuard;
-    private final WebClient webClient;
+    private final HttpClient urlCheckClient;
+    /**
+     * Requests a URL with the given method and returns its status code, after any redirects followed.
+     */
+    private final BiFunction<HttpMethod, URI, Mono<Integer>> statusRequest;
     private final WebClient vocabularyClient;
 
     public ModelResponseValidator(@Lazy ModelService modelService,
@@ -139,17 +146,19 @@ public class ModelResponseValidator implements ResourceValidator {
         this.objectMapper = objectMapper;
         this.urlGuard = urlGuard;
         // Redirects are followed only to URLs the guard allows, and every connection, including redirect hops,
-        // is refused unless it goes to a public address.
+        // is refused unless it goes to a public address. Every connection is closed once the status is read, so
+        // connections aren't pooled.
         CatalogueLibProperties.UrlCheckProperties urlChecks = properties.getModel().getValidation().getUrl();
-        this.webClient = WebClient.builder()
-                .clientConnector(new ReactorClientHttpConnector(
-                        urlGuard.applyTo(urlClientCustomizer.apply(HttpClient.create())
-                                .followRedirect((request, response) -> isAllowedRedirect(request, response))
-                                .responseTimeout(urlChecks.getResponseTimeout())
-                                .option(ChannelOption.CONNECT_TIMEOUT_MILLIS,
-                                        Math.toIntExact(urlChecks.getConnectTimeout().toMillis())))
-                ))
-                .build();
+        this.urlCheckClient = urlGuard.applyTo(urlClientCustomizer.apply(HttpClient.newConnection())
+                .followRedirect((request, response) -> isAllowedRedirect(request, response))
+                .responseTimeout(urlChecks.getResponseTimeout())
+                .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, Math.toIntExact(urlChecks.getConnectTimeout().toMillis()))
+                .secure(spec -> spec.sslContext(Http11SslContextSpec.forClient())
+                        .handshakeTimeout(urlChecks.getConnectTimeout()))
+                .headers(headers -> headers
+                        .set(HttpHeaders.USER_AGENT, urlChecks.getUserAgent())
+                        .set(HttpHeaders.ACCEPT, "*/*")));
+        this.statusRequest = this::requestStatusLine;
         // Vocabulary hosts come from the model or catalogue-lib.model.validation.base-url, not from submitted values,
         // and may be private. Redirects are followed within the same origin, or to URLs the guard allows.
         this.vocabularyClient = WebClient.builder()
@@ -866,19 +875,38 @@ public class ModelResponseValidator implements ResourceValidator {
                         result.outcome(), (System.nanoTime() - start) / 1_000_000));
     }
 
+    /**
+     * Requests the URL with HEAD and, when HEAD gets an answer other than success, a redirect or throttling, with GET
+     * for the first byte: some servers refuse HEAD or answer it differently.
+     */
     private Mono<HttpStatusCode> requestStatus(URI uri) {
-        return webClient.head()
-                .uri(uri)
-                .exchangeToMono(response -> Mono.just(response.statusCode()))
-                .flatMap(status -> status.isSameCodeAs(HttpStatus.METHOD_NOT_ALLOWED)
-                        ? webClient.get()
-                                .uri(uri)
-                                // only the status is needed, so ask for as little of the body as possible
-                                .header(HttpHeaders.RANGE, "bytes=0-0")
-                                .exchangeToMono(response -> Mono.just(response.statusCode()))
+        return statusRequest.apply(HttpMethod.HEAD, uri)
+                .flatMap(status -> isConclusiveHeadStatus(status)
+                        ? Mono.just(status)
+                        : statusRequest.apply(HttpMethod.GET, uri)
                                 // an empty resource can't satisfy the range but does exist
-                                .map(s -> s.isSameCodeAs(HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE) ? HttpStatus.OK : s)
-                        : Mono.just(status));
+                                .map(s -> s == HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE.value() ? HttpStatus.OK.value() : s))
+                .map(HttpStatusCode::valueOf);
+    }
+
+    private static boolean isConclusiveHeadStatus(int status) {
+        return (status >= 200 && status < 400) || status == HttpStatus.TOO_MANY_REQUESTS.value();
+    }
+
+    /**
+     * Sends the request and returns the status of the final response, then closes the connection without reading
+     * the body.
+     */
+    private Mono<Integer> requestStatusLine(HttpMethod method, URI uri) {
+        HttpClient client = method == HttpMethod.GET
+                // only the status is needed, so ask for as little of the body as possible
+                ? urlCheckClient.headers(headers -> headers.set(HttpHeaders.RANGE, "bytes=0-0"))
+                : urlCheckClient;
+        return client.request(io.netty.handler.codec.http.HttpMethod.valueOf(method.name()))
+                .uri(uri)
+                .responseConnection((response, connection) -> Mono.just(response.status().code())
+                        .doFinally(signal -> connection.dispose()))
+                .next();
     }
 
     private static UrlCheckResult classify(PendingUrlCheck check, HttpStatusCode status) {

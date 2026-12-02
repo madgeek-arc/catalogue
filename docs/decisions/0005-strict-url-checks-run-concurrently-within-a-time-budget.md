@@ -42,9 +42,11 @@ upper bound, while the number of requests in flight stays limited.
   [ADR 0003](0003-outbound-requests-to-submitted-urls-are-address-checked-at-connect-time.md) requires.
   An unknown host and a DNS timeout can then be told apart, and resolution stops when the budget runs
   out.
-- Each check requests the URL with HEAD, and a GET for the first byte when HEAD is refused.
-- Per URL: connect and response timeouts and a redirect limit. Per submission: a time budget that
-  covers host resolution.
+- Each check requests the URL with HEAD, and with a GET for the first byte when the HEAD answer is
+  not a success, a redirect or throttling. Only the status line is read: the connection is closed
+  without reading the body, so a server that ignores the range can't make the check download a file.
+- Per URL: connect and response timeouts (the connect timeout also bounds the TLS handshake) and a
+  redirect limit. Per submission: a time budget that covers host resolution.
 - URLs not checked within the budget always fail, whatever the `on-unavailable` setting
   ([ADR 0004](0004-unavailable-remote-ends-fail-validation-unless-accepted.md)), so a submission can't
   get URLs stored unverified by including more of them than can be checked in time.
@@ -65,8 +67,9 @@ upper bound, while the number of requests in flight stays limited.
 
 `ModelResponseValidatorTest$StrictUrlChecks`: `urlsAreCheckedConcurrently`,
 `sameUrlInSeveralFieldsIsCheckedOnce`, `redirectsBeyondTheLimitAreRejected`,
-`urlsUncheckedWithinTheTotalTimeoutAlwaysFail`, `resolvingHostsCountsTowardsTheTotalTimeout` and
-`headRejectedFallsBackToGetForTheFirstByte`; `$BlockedUrlsUnderLenientPolicy`:
+`urlsUncheckedWithinTheTotalTimeoutAlwaysFail`, `resolvingHostsCountsTowardsTheTotalTimeout`,
+`headRejectedFallsBackToGetForTheFirstByte`, `headErrorFallsBackToGet` and
+`getFallbackClosesTheConnectionWithoutReadingTheBody`; `$BlockedUrlsUnderLenientPolicy`:
 `hostNameResolvingToANonPublicAddressIsRejectedWithoutBeingFetched`.
 
 ## Pros and Cons of the Options
@@ -96,7 +99,7 @@ upper bound, while the number of requests in flight stays limited.
 ## More Information
 
 The settings are `catalogue-lib.model.validation.url.concurrency`, `.connect-timeout`,
-`.response-timeout`, `.total-timeout` and `.max-redirects` (see [configuration](../configuration.md)).
+`.response-timeout`, `.total-timeout`, `.max-redirects` and `.user-agent` (see [configuration](../configuration.md)).
 Failed URLs are reported together in the `invalidUrls` property of the error response (see
 [API](../api.md#url-validation-errors)). For strict URL checks, this refines the pre-request check of
 [ADR 0003](0003-outbound-requests-to-submitted-urls-are-address-checked-at-connect-time.md): the DNS

@@ -43,6 +43,8 @@ import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
+import java.util.function.BiFunction;
+import java.util.concurrent.CompletableFuture;
 import java.net.SocketException;
 import javax.net.ssl.SSLHandshakeException;
 import io.netty.handler.codec.DecoderException;
@@ -111,14 +113,13 @@ class ModelResponseValidatorTest {
 
         validator = new ModelResponseValidator(modelService, properties, objectMapper);
 
-        // Mock WebClient to return HTTP 200 for every request, avoiding real network calls.
+        // Every URL check and vocabulary lookup gets HTTP 200, avoiding real network calls.
+        BiFunction<HttpMethod, URI, Mono<Integer>> ok = (method, uri) -> Mono.just(200);
         WebClient mockWebClient = mock(WebClient.class, RETURNS_DEEP_STUBS);
         WebClient.RequestHeadersSpec<?> getSpec = mockWebClient.get().uri(any(URI.class));
-        WebClient.RequestHeadersSpec<?> headSpec = mockWebClient.head().uri(any(URI.class));
         lenient().doReturn(Mono.just(HttpStatus.OK)).when(getSpec).exchangeToMono(any());
-        lenient().doReturn(Mono.just(HttpStatus.OK)).when(headSpec).exchangeToMono(any());
 
-        ReflectionTestUtils.setField(validator, "webClient", mockWebClient);
+        ReflectionTestUtils.setField(validator, "statusRequest", ok);
         ReflectionTestUtils.setField(validator, "vocabularyClient", mockWebClient);
     }
 
@@ -834,6 +835,90 @@ class ModelResponseValidatorTest {
             try {
                 realValidator(p -> {}).validateUrl(field, url(server, "/no-head"));
                 assertEquals(List.of("bytes=0-0"), ranges);
+            } finally {
+                server.stop(0);
+            }
+        }
+
+        @Test
+        void headErrorFallsBackToGet() throws Exception {
+            HttpServer server = startServer(exchange -> {
+                int headStatus = Integer.parseInt(exchange.getRequestURI().getPath().substring(1));
+                status(exchange.getRequestMethod().equals("HEAD") ? headStatus : 200).handle(exchange);
+            });
+            try {
+                ModelResponseValidator validator = realValidator(onUnavailable(CatalogueLibProperties.OnUnavailable.REJECT));
+                for (String headStatus : List.of("501", "404", "403", "400")) {
+                    assertDoesNotThrow(() -> validator.validateUrl(field, url(server, "/" + headStatus)), headStatus);
+                }
+            } finally {
+                server.stop(0);
+            }
+        }
+
+        @Test
+        void throttledHeadIsNotRetriedWithGet() throws Exception {
+            List<String> methods = new CopyOnWriteArrayList<>();
+            HttpServer server = startServer(exchange -> {
+                methods.add(exchange.getRequestMethod());
+                status(429).handle(exchange);
+            });
+            try {
+                ValidationException e = assertThrows(ValidationException.class,
+                        () -> realValidator(p -> {}).validateUrl(field, url(server, "/busy")));
+                assertEquals(ValidationException.Reason.UNAVAILABLE, e.getInvalidUrls().getFirst().reason());
+                assertEquals(List.of("HEAD"), methods);
+            } finally {
+                server.stop(0);
+            }
+        }
+
+        @Test
+        void getFallbackClosesTheConnectionWithoutReadingTheBody() throws Exception {
+            CompletableFuture<IOException> writeFailure = new CompletableFuture<>();
+            HttpServer server = startServer(exchange -> {
+                if (exchange.getRequestMethod().equals("HEAD")) {
+                    status(405).handle(exchange);
+                    return;
+                }
+                // ignores the range and streams an endless body
+                exchange.sendResponseHeaders(200, 0);
+                byte[] chunk = new byte[64 * 1024];
+                try (var body = exchange.getResponseBody()) {
+                    while (true) {
+                        body.write(chunk);
+                    }
+                } catch (IOException e) {
+                    writeFailure.complete(e);
+                }
+            });
+            try {
+                ModelResponseValidator validator = realValidator(p -> {
+                    p.getModel().getValidation().getUrl().setResponseTimeout(Duration.ofSeconds(5));
+                    p.getModel().getValidation().getUrl().setTotalTimeout(Duration.ofSeconds(3));
+                });
+                long start = System.nanoTime();
+                validator.validateUrl(field, url(server, "/large-file"));
+
+                assertTrue(Duration.ofNanos(System.nanoTime() - start).toMillis() < 2000);
+                assertNotNull(writeFailure.get(5, TimeUnit.SECONDS));
+            } finally {
+                server.stop(0);
+            }
+        }
+
+        @Test
+        void requestsCarryTheConfiguredUserAgent() throws Exception {
+            List<String> userAgents = new CopyOnWriteArrayList<>();
+            HttpServer server = startServer(exchange -> {
+                userAgents.add(exchange.getRequestHeaders().getFirst("User-Agent"));
+                status(200).handle(exchange);
+            });
+            try {
+                realValidator(p -> {}).validateUrl(field, url(server, "/default"));
+                realValidator(p -> p.getModel().getValidation().getUrl().setUserAgent("ExampleChecker/1.0"))
+                        .validateUrl(field, url(server, "/custom"));
+                assertEquals(List.of("Mozilla/5.0 (compatible; CatalogueLinkChecker)", "ExampleChecker/1.0"), userAgents);
             } finally {
                 server.stop(0);
             }

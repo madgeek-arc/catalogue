@@ -22,6 +22,7 @@ import jakarta.validation.ConstraintValidator;
 import jakarta.validation.ConstraintValidatorContext;
 import jakarta.validation.Payload;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Positive;
 import jakarta.validation.constraints.PositiveOrZero;
 import org.springframework.boot.context.properties.ConfigurationProperties;
@@ -351,6 +352,12 @@ public class CatalogueLibProperties {
          */
         private OnUnavailable onUnavailable = OnUnavailable.REJECT;
 
+        /**
+         * {@code User-Agent} header of URL check requests. Some sites refuse requests without a recognisable one.
+         */
+        @NotBlank
+        private String userAgent = "Mozilla/5.0 (compatible; CatalogueLinkChecker)";
+
         public Duration getConnectTimeout() {
             return connectTimeout;
         }
@@ -397,6 +404,14 @@ public class CatalogueLibProperties {
 
         public void setOnUnavailable(OnUnavailable onUnavailable) {
             this.onUnavailable = onUnavailable;
+        }
+
+        public String getUserAgent() {
+            return userAgent;
+        }
+
+        public void setUserAgent(String userAgent) {
+            this.userAgent = userAgent;
         }
     }
 
