@@ -27,6 +27,27 @@ mvn test -Dtest='ModelResponseValidatorTest*'
 
 Result on `version/10.0.0`: 224 tests, 0 failures. No external services are needed.
 
+## Stress test
+
+`service/ModelResponseValidatorStressTest` (3 tests, about 7 s) is tagged `stress` and left out of the
+default build:
+
+```bash
+mvn test -Dtest=ModelResponseValidatorStressTest -Dgroups=stress -DexcludedGroups=
+```
+
+It runs strict URL checks against local servers that answer late, never answer, refuse HEAD (405, 501,
+403), stream an endless body, redirect in a loop, refuse or drop connections, or answer 404, 410, 403,
+429 and 5xx. It checks:
+
+- the reason reported for every URL of a 120-URL submission, under both `on-unavailable` settings;
+- that a submission whose checks outlast `total-timeout` fails every URL as `timeout` within the budget;
+- 16 submissions at once through one validator, each with its own correct result;
+- at most `concurrency` requests in flight per submission, counted on the client;
+- that every endless body is abandoned rather than read.
+
+There is no limit across submissions: 16 submissions at once reach 16 × 8 requests in flight.
+
 ## Not covered
 
 Controller request handling beyond routing and status codes, the validator inside a running registry, the resource-type sync against a real registry and the Flyway
