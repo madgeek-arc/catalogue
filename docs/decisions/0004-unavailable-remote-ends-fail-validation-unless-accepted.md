@@ -6,12 +6,11 @@ date: 2026-12-02
 
 ## Context and Problem Statement
 
-Two validations depend on another service answering. A URL field with strict validation is checked by
-requesting the submitted URL. A vocabulary field is checked by looking the submitted value up in the
-vocabulary's endpoint. When the request can't be completed (a timeout, a refused, reset or prematurely
-closed connection, a DNS lookup that timed out, or a 5xx, 408 or 429 answer), the value can't be
-verified either way, and validation failed. While a referenced service was down, every create and
-update of a resource that referenced it was blocked.
+Two validations depend on another service answering: a URL field with strict validation is checked by
+requesting the submitted URL, and a vocabulary field by looking the value up in the vocabulary's
+endpoint. When the remote end is unavailable (it times out, refuses or drops the connection, or answers
+that it is overloaded or failing), the value can't be verified either way, and validation failed. While
+a referenced service was down, every edit of a resource that referenced it was blocked.
 
 URL checks reach addresses chosen by whoever submits the resource, and a refusal by the address guard
 ([ADR 0003](0003-outbound-requests-to-submitted-urls-are-address-checked-at-connect-time.md)) also
@@ -24,7 +23,8 @@ What should validation do with a value it could not verify because the remote en
 * Where a deployment accepts it, an outage of a referenced service should not block edits.
 * Deployments that rely on verification must keep it without configuration changes.
 * No setting may let a submitted URL reach, or be accepted for, a non-public address.
-* A value that is known to be wrong (unknown host, 404) must never be accepted.
+* A value that is known to be wrong, or a failure that can't be told apart from one, must never be
+  accepted.
 
 ## Considered Options
 
@@ -40,16 +40,16 @@ Chosen option: "Configure the policy per check kind for the deployment, failing 
 it lets a deployment keep accepting edits during an outage while deployments that rely on
 verification keep it, and it fits the existing configuration without changes to models or storage.
 
-- URL checks and vocabulary lookups each have an `on-unavailable` setting, `reject` (default) or
-  `accept`. With `accept`, the unverified value is stored and a warning is logged.
-- An address refused by the address guard always fails, whatever the setting.
-- An unknown host, a 404 and any non-success answer other than 5xx, 408 and 429 always fail.
-- Only the failures listed in the context count as unavailable, including a TLS handshake that timed out. A
-  failed TLS handshake (such as an expired or untrusted certificate), a malformed answer and any other
-  failure always fail: they say something about the URL, or can't be told apart from a fault.
-- Only vocabularies with an absolute URL can be accepted unverified. Lookups resolved against the
-  configured base URL reach the host application's own endpoints, where a failure is a fault to
+- URL checks and vocabulary lookups each have a setting to reject (the default) or accept a value whose
+  remote end is unavailable. An accepted value is stored unverified, with a warning.
+- Only failures that say nothing about the value count as unavailable. A refused address, an unknown
+  host, an answer that the resource is missing or forbidden, a failed TLS handshake and any failure that
+  can't be classified always fail.
+- Only vocabularies with their own absolute URL can be accepted unverified. Lookups resolved against
+  the configured base URL reach the host application's own endpoints, where a failure is a fault to
   surface.
+
+[Configuration](../configuration.md) lists the settings and which failures count as unavailable.
 
 ### Consequences
 
@@ -64,15 +64,9 @@ verification keep it, and it fits the existing configuration without changes to 
 
 ### Confirmation
 
-`ModelResponseValidatorTest$StrictUrlChecks` (unavailable statuses, timeouts, refused, closed and
-reset connections, unknown hosts, DNS timeouts and TLS failures under both settings, including
-`unknownHostIsRejectedUnderEitherPolicy`, `dnsTimeoutFollowsThePolicy`,
-`tlsFailureIsAnErrorUnderEitherPolicy`, `connectionClosedWithoutAnAnswerFollowsThePolicy` and
-`connectionResetFollowsThePolicy`), `$BlockedUrlsUnderLenientPolicy` (refused addresses before the
-request, at connect time and on a redirect, under `accept`), `$UnavailableVocabulary` and
-`$FailureClassification` (unknown hosts and DNS timeouts, including an unknown vocabulary host under
-`accept`, and TLS and protocol failures). `ModelResponseValidatorStressTest` checks the outcome of every
-kind of failure under both settings, under load.
+`ModelResponseValidatorTest` checks each kind of failure under both settings, including refused
+addresses under `accept`, and the classification of failures. `ModelResponseValidatorStressTest`
+checks the same under load.
 
 ## Pros and Cons of the Options
 
@@ -106,8 +100,6 @@ kind of failure under both settings, under load.
 
 ## More Information
 
-The settings are `catalogue-lib.model.validation.url.on-unavailable` and
-`catalogue-lib.model.validation.vocabulary.on-unavailable` (see [configuration](../configuration.md)).
 How long a URL check may take before it counts as unavailable is decided in
 [ADR 0005](0005-strict-url-checks-run-concurrently-within-a-time-budget.md). Revisit if re-validation
 of stored values becomes possible.
