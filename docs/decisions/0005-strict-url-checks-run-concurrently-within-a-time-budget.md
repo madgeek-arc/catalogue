@@ -1,6 +1,6 @@
 ---
 status: accepted
-date: 2026-12-01
+date: 2026-12-02
 ---
 # Strict URL Checks of a Submission Run Concurrently Within a Time Budget
 

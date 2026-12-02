@@ -1,6 +1,6 @@
 ---
 status: accepted
-date: 2026-12-01
+date: 2026-12-02
 ---
 # Unavailable Remote Ends Fail Validation Unless a Deployment Accepts Them per Check Kind
 
