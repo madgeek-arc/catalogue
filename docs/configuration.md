@@ -47,8 +47,8 @@ catalogue-lib:
         on-unavailable: accept
 ```
 
-URLs pointing to non-public addresses, unknown hosts, `404`s and URLs not checked within
-`url.total-timeout` still fail
+URLs pointing to non-public addresses, unknown hosts, error answers other than 5xx, 408 and 429,
+failed TLS handshakes, and URLs not checked within `url.total-timeout` still fail
 ([ADR 0004](decisions/0004-unavailable-remote-ends-fail-validation-unless-accepted.md)).
 
 ## Registry settings

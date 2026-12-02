@@ -43,8 +43,8 @@ verification keep it, and it fits the existing configuration without changes to 
 - URL checks and vocabulary lookups each have an `on-unavailable` setting, `reject` (default) or
   `accept`. With `accept`, the unverified value is stored and a warning is logged.
 - An address refused by the address guard always fails, whatever the setting.
-- An unknown host, a 404 and any other non-success answer always fail.
-- Only the failures listed above count as unavailable, including a TLS handshake that timed out. A
+- An unknown host, a 404 and any non-success answer other than 5xx, 408 and 429 always fail.
+- Only the failures listed in the context count as unavailable, including a TLS handshake that timed out. A
   failed TLS handshake (such as an expired or untrusted certificate), a malformed answer and any other
   failure always fail: they say something about the URL, or can't be told apart from a fault.
 - Only vocabularies with an absolute URL can be accepted unverified. Lookups resolved against the
@@ -64,13 +64,15 @@ verification keep it, and it fits the existing configuration without changes to 
 
 ### Confirmation
 
-`ModelResponseValidatorTest$StrictUrlChecks` (unavailable statuses, timeouts and refused connections
-under both settings), `$BlockedUrlsUnderLenientPolicy` (refused addresses before the request, at
-connect time and on a redirect, under `accept`), `$UnavailableVocabulary` and
+`ModelResponseValidatorTest$StrictUrlChecks` (unavailable statuses, timeouts, refused, closed and
+reset connections, unknown hosts, DNS timeouts and TLS failures under both settings, including
+`unknownHostIsRejectedUnderEitherPolicy`, `dnsTimeoutFollowsThePolicy`,
+`tlsFailureIsAnErrorUnderEitherPolicy`, `connectionClosedWithoutAnAnswerFollowsThePolicy` and
+`connectionResetFollowsThePolicy`), `$BlockedUrlsUnderLenientPolicy` (refused addresses before the
+request, at connect time and on a redirect, under `accept`), `$UnavailableVocabulary` and
 `$FailureClassification` (unknown hosts and DNS timeouts, including an unknown vocabulary host under
-`accept`, and TLS and protocol failures), and `$StrictUrlChecks`: `unknownHostIsRejectedUnderEitherPolicy`,
-`dnsTimeoutFollowsThePolicy`, `tlsFailureIsAnErrorUnderEitherPolicy`,
-`connectionClosedWithoutAnAnswerFollowsThePolicy` and `connectionResetFollowsThePolicy`.
+`accept`, and TLS and protocol failures). `ModelResponseValidatorStressTest` checks the outcome of every
+kind of failure under both settings, under load.
 
 ## Pros and Cons of the Options
 

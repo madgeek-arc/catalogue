@@ -34,7 +34,7 @@
 | Item | Value | Evidence |
 |---|---|---|
 | Java | 25 (`-parameters`) | `pom.xml` |
-| Spring Boot | 4.1.3. MVC controllers, `spring-boot-starter-webflux` for `WebClient`/`Mono` | `pom.xml` |
+| Spring Boot | 4.1.3. MVC controllers, `spring-boot-starter-webflux` for `WebClient`/`Mono` and Reactor Netty's `HttpClient` (strict URL checks) | `pom.xml` |
 | Registry | `registry-core-rest`, `registry-core-helper` 5.0.0 through `registry-bom` | `pom.xml` `registry.version` |
 | XML | `jakarta.xml.bind-api`. The `JAXBContext` comes from the registry (`registry.jaxb.include-packages`) | `pom.xml` |
 | JSON | Jackson 3 (`tools.jackson`, plus XML), Jayway JsonPath | `pom.xml` |
@@ -82,8 +82,9 @@ flowchart LR
    `catalogue-lib.model.validation.enabled`), which finds the models with `resourceType=<type>`.
    None, or more than one: it logs `WARN` and **skips validation**. Otherwise it validates the payload
    recursively against the model's sections and fields. Vocabulary fields may trigger HTTP lookups
-   relative to `catalogue-lib.model.validation.base-url`. URL fields are fetched only when they resolve
-   to public addresses.
+   relative to `catalogue-lib.model.validation.base-url`. Strict URL fields are checked after the
+   other validations pass, a few at a time within a time budget, and only on public addresses: an IP
+   address is checked before the request, a host name when connecting.
 3. The resource is stored through the registry.
 
 (classes above)
@@ -91,7 +92,8 @@ flowchart LR
 ## Data and state
 
 Models and resources live in the registry (PostgreSQL, plus Elasticsearch if the host enables it).
-Catalogue holds no state. The validator keeps the model of the current validation per thread.
+Catalogue holds no state. The validator keeps the model of the current validation, and the strict URLs
+it collects, per thread.
 
 A Flyway repeatable migration (`R__Catalogue_Migrate_model_package_in_resource_type_class.sql`)
 rewrites stored `class` properties of resource types from the 9.x package `catalogue.ui.domain` to

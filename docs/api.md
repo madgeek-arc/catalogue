@@ -40,7 +40,6 @@ A host advice for the same exception types wins only with a higher precedence.
 | `MissingResourceEmbeddingsException`, `SQLException`, `DataAccessException` | 422 |
 | `UnsupportedOperationException` | 501 |
 | `ResourceException`, `HttpClientErrorException` | their own status |
-
 | `MethodArgumentNotValidException` and other Spring `ErrorResponse` exceptions | their own status |
 | Anything else | 500, with a generic message. The exception is logged at `ERROR` |
 
@@ -56,9 +55,9 @@ problem detail carries every failed URL, in field order, in an `invalidUrls` pro
 ]
 ```
 
-`reason` is one of `not-allowed` (non-public address, before the request or at connect time),
-`status` (non-success answer, too many redirects, or a redirect to a non-public address, with the 3xx
-code), `unknown-host`, `unavailable` (only when `catalogue-lib.model.validation.url.on-unavailable`
+`reason` is one of `not-allowed` (non-public address, before the request or at connect time, including
+a redirect to a host name that resolves to one), `status` (non-success answer, too many redirects, or a
+redirect to a non-public IP address or a non-http(s) URL, with the 3xx code), `unknown-host`, `unavailable` (only when `catalogue-lib.model.validation.url.on-unavailable`
 is `reject`), `timeout` (not checked within `catalogue-lib.model.validation.url.total-timeout`) and
 `error` (any other failure, such as a failed TLS handshake or a malformed answer). `status` is present
 for `status` and for `unavailable` answers.

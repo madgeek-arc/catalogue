@@ -32,8 +32,8 @@ How should the URL checks of one submission be run and bounded?
 ## Decision Outcome
 
 Chosen option: "Check URLs concurrently with a fixed concurrency, within per-URL timeouts and a
-per-submission time budget", because the wait becomes about as long as the slowest URL, within a fixed
-upper bound, while the number of requests in flight stays limited.
+per-submission time budget", because the wait shrinks to that of the slowest URLs taken a fixed number
+at a time, within a fixed upper bound, while the number of requests in flight stays limited.
 
 - URLs are collected while the fields are walked, de-duplicated, and checked after the walk, a fixed
   number at a time.
@@ -54,13 +54,16 @@ upper bound, while the number of requests in flight stays limited.
 
 ### Consequences
 
-* Good, because a submission waits about as long as its slowest URL, never longer than the budget.
+* Good, because a submission with no more URLs than the concurrency waits about as long as its slowest
+  URL, and no submission waits longer than the budget.
 * Good, because a URL used in several fields is requested once.
 * Bad, because the per-URL timeouts are shorter than before, so a slow but valid URL that passed
   before can now fail.
 * Bad, because a submission with many strict URLs, or slow hosts, can fail on the budget.
 * Bad, because outbound requests per submission are limited only by the concurrency and the budget,
   not by a count.
+* Bad, because nothing limits checks across submissions: concurrent submissions each run their own
+  checks, so 16 submissions at once can have 128 requests in flight.
 * Bad, because vocabulary lookups are not covered: they still run one at a time with fixed timeouts.
 
 ### Confirmation
@@ -70,7 +73,9 @@ upper bound, while the number of requests in flight stays limited.
 `urlsUncheckedWithinTheTotalTimeoutAlwaysFail`, `resolvingHostsCountsTowardsTheTotalTimeout`,
 `headRejectedFallsBackToGetForTheFirstByte`, `headErrorFallsBackToGet` and
 `getFallbackClosesTheConnectionWithoutReadingTheBody`; `$BlockedUrlsUnderLenientPolicy`:
-`hostNameResolvingToANonPublicAddressIsRejectedWithoutBeingFetched`.
+`hostNameResolvingToANonPublicAddressIsRejectedWithoutBeingFetched`. `ModelResponseValidatorStressTest`
+checks the concurrency limit per submission, the budget, the requests sent for each kind of answer and
+that bodies are left unread, under load.
 
 ## Pros and Cons of the Options
 
@@ -82,8 +87,8 @@ upper bound, while the number of requests in flight stays limited.
 ### Check all URLs of a submission at once, without a limit
 
 * Good, because the wait is as short as possible.
-* Bad, because a large submission floods the shared connection pool, whose overflow errors would count
-  as unavailability, and sends a burst of requests to the checked hosts, inviting 429 answers.
+* Bad, because a large submission opens as many connections at once as it has URLs, and sends a burst
+  of requests to the checked hosts, inviting 429 answers.
 
 ### Check URLs concurrently with a fixed concurrency, within per-URL timeouts and a per-submission time budget
 
