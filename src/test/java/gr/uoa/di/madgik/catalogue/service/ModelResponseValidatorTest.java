@@ -38,6 +38,7 @@ import gr.uoa.di.madgik.catalogue.http.BlockedUrlException;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
+import java.net.Socket;
 import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -1101,6 +1102,31 @@ class ModelResponseValidatorTest {
         }
 
         @Test
+        void connectionResetFollowsThePolicy() throws Exception {
+            try (ServerSocket socket = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+                Thread.ofVirtual().start(() -> {
+                    while (!socket.isClosed()) {
+                        try {
+                            Socket connection = socket.accept();
+                            // reads the request line, then resets the connection instead of answering
+                            connection.getInputStream().read(new byte[64]);
+                            connection.setSoLinger(true, 0);
+                            connection.close();
+                        } catch (IOException e) {
+                            return;
+                        }
+                    }
+                });
+                String url = "http://127.0.0.1:" + socket.getLocalPort() + "/";
+                ValidationException e = assertThrows(ValidationException.class,
+                        () -> realValidator(onUnavailable(CatalogueLibProperties.OnUnavailable.REJECT)).validateUrl(field, url));
+                assertEquals(ValidationException.Reason.UNAVAILABLE, e.getInvalidUrls().getFirst().reason());
+                assertDoesNotThrow(
+                        () -> realValidator(onUnavailable(CatalogueLibProperties.OnUnavailable.ACCEPT)).validateUrl(field, url));
+            }
+        }
+
+        @Test
         void resolvingHostsCountsTowardsTheTotalTimeout() {
             stubModel(strictUrlField("first"), strictUrlField("second"));
             ModelResponseValidator validator = realValidator(onUnavailable(CatalogueLibProperties.OnUnavailable.ACCEPT)
@@ -1354,6 +1380,17 @@ class ModelResponseValidatorTest {
             assertTrue(ModelResponseValidator.isUnavailable(requestFailure(PrematureCloseException.TEST_EXCEPTION)));
             assertTrue(ModelResponseValidator.isUnavailable(
                     requestFailure(new SslHandshakeTimeoutException("handshake timed out after 3000ms"))));
+        }
+
+        @Test
+        void connectionResetReportedByTheNativeTransportIsUnavailable() {
+            // how the epoll transport reports a reset: a plain IOException identified only by its message
+            assertTrue(ModelResponseValidator.isUnavailable(requestFailure(
+                    new IOException("recvAddress(..) failed with error(-104): Connection reset by peer"))));
+            assertTrue(ModelResponseValidator.isUnavailable(requestFailure(
+                    new IOException("writevAddresses(..) failed with error(-32): Broken pipe"))));
+            assertFalse(ModelResponseValidator.isUnavailable(requestFailure(new IOException())));
+            assertFalse(ModelResponseValidator.isUnavailable(requestFailure(new IOException("Stream closed"))));
         }
 
         @Test

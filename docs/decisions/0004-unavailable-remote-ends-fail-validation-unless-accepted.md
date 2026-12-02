@@ -69,8 +69,8 @@ under both settings), `$BlockedUrlsUnderLenientPolicy` (refused addresses before
 connect time and on a redirect, under `accept`), `$UnavailableVocabulary` and
 `$FailureClassification` (unknown hosts and DNS timeouts, including an unknown vocabulary host under
 `accept`, and TLS and protocol failures), and `$StrictUrlChecks`: `unknownHostIsRejectedUnderEitherPolicy`,
-`dnsTimeoutFollowsThePolicy`, `tlsFailureIsAnErrorUnderEitherPolicy` and
-`connectionClosedWithoutAnAnswerFollowsThePolicy`.
+`dnsTimeoutFollowsThePolicy`, `tlsFailureIsAnErrorUnderEitherPolicy`,
+`connectionClosedWithoutAnAnswerFollowsThePolicy` and `connectionResetFollowsThePolicy`.
 
 ## Pros and Cons of the Options
 

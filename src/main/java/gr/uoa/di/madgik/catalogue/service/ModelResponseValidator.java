@@ -52,6 +52,7 @@ import tools.jackson.core.JacksonException;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.core.type.TypeReference;
 
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.net.URI;
 import java.net.URISyntaxException;
@@ -950,8 +951,8 @@ public class ModelResponseValidator implements ResourceValidator {
 
     /**
      * Failures that say the remote end could not be reached or did not answer in time, not that the requested URL
-     * or value is wrong. {@link SocketException} covers refused and reset connections, connect timeouts and
-     * unreachable hosts.
+     * or value is wrong. {@link SocketException} covers refused connections, connect timeouts, unreachable hosts
+     * and, with the NIO transport, reset connections.
      */
     private static final List<Class<? extends Throwable>> UNAVAILABLE_CAUSES = List.of(
             SocketException.class,
@@ -977,7 +978,22 @@ public class ModelResponseValidator implements ResourceValidator {
         if (findCause(error, SSLException.class) != null) {
             return false;
         }
-        return UNAVAILABLE_CAUSES.stream().anyMatch(type -> findCause(error, type) != null);
+        return UNAVAILABLE_CAUSES.stream().anyMatch(type -> findCause(error, type) != null) || isConnectionReset(error);
+    }
+
+    /**
+     * Whether the cause chain holds a reset or broken connection. The native epoll transport reports these as a
+     * plain {@link IOException} that only its message identifies.
+     */
+    private static boolean isConnectionReset(Throwable error) {
+        Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Throwable cause = error; cause != null && seen.add(cause); cause = cause.getCause()) {
+            if (cause instanceof IOException && cause.getMessage() != null
+                    && (cause.getMessage().contains("Connection reset by peer") || cause.getMessage().contains("Broken pipe"))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
