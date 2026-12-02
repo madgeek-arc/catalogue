@@ -58,4 +58,5 @@ broken.
 
 ## More Information
 
-Related decisions (relates to, supersedes, superseded by), links, and when to revisit the decision.
+Related decisions (relates to, refines, supersedes), links, and when to revisit the decision. Links to
+later records that refine or supersede this one are added here when those are accepted, with the date.

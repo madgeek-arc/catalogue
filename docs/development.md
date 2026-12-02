@@ -47,4 +47,6 @@ that makes the change. Review of the pull request is the proposal: the record is
 `accepted` and the merge date.
 
 An accepted record is not rewritten. A changed decision gets a new record, and the old one's status
-becomes `superseded by NNNN`.
+becomes `superseded by NNNN`. A later record that refines or supersedes an earlier one is linked from
+the earlier one's More Information, with the date the link was added; the earlier record's decision
+text and date stay unchanged.
