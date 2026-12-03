@@ -364,13 +364,18 @@ public class ModelResponseValidator implements ResourceValidator {
     }
 
     /**
-     * Validates that a list of fields is present in an object.
+     * Validates the fields of an object against their definitions.
+     * <p>
+     * A composite field holds a single entry or a list of entries, each one an object of its subfields.
+     * Mandatory subfields are enforced only in entries that hold at least one value, so an optional
+     * composite may be left empty while a partly filled entry is rejected. Entries without any value
+     * are removed, and a composite left without entries is set to null.
      *
      * @param object    The {@link Object object} to validate.
      * @param fields    {@link List}<{@link UiField}>
-     * @param mandatory Initial mandatory value.
+     * @param mandatory whether mandatory fields are enforced in this object.
      * @param path      keeps track of the path of every field for displaying errors.
-     * @return if a field is empty
+     * @return true if every field is empty
      */
     private boolean validateFields(Object object, List<UiField> fields, boolean mandatory, Deque<String> path) {
         boolean empty = true;
@@ -386,21 +391,23 @@ public class ModelResponseValidator implements ResourceValidator {
                 value = map.get(field.getName());
             }
             if (field.getSubFields() != null && !field.getSubFields().isEmpty()) {
-                if (value instanceof List<?>) {
-                    for (Object ans : (List<?>) value) {
-                        Object childValue = null;
-                        if (ans instanceof LinkedHashMap<?, ?>) {
-                            LinkedHashMap<?, ?> childMap = (LinkedHashMap<?, ?>) ans;
-                            childValue = childMap.get(field.getName());
+                if (value instanceof List<?> entries) {
+                    List<Object> filledEntries = new ArrayList<>();
+                    for (Object entry : entries) {
+                        boolean entryEmpty = validateFields(entry, field.getSubFields(), isMeaningful(entry), path);
+                        if (!entryEmpty) {
+                            filledEntries.add(entry);
                         }
-                        boolean childEmpty = validateFields(childValue, field.getSubFields(), mandatory && field.getForm().getMandatory(), path);
-                        removeCompositeFieldIfEmpty(field, ans, childEmpty);
-                        fieldEmpty = fieldEmpty && childEmpty;
+                    }
+                    fieldEmpty = filledEntries.isEmpty();
+                    if (fieldEmpty || filledEntries.size() < entries.size()) {
+                        replaceFieldValue(object, field, fieldEmpty ? null : filledEntries);
                     }
                 } else {
-                    boolean childEmpty = validateFields(value, field.getSubFields(), mandatory && field.getForm().getMandatory(), path);
-                    removeCompositeFieldIfEmpty(field, object, childEmpty);
-                    fieldEmpty = childEmpty;
+                    fieldEmpty = validateFields(value, field.getSubFields(), isMeaningful(value), path);
+                    if (fieldEmpty) {
+                        replaceFieldValue(object, field, null);
+                    }
                 }
             }
             if (mandatory && Boolean.TRUE.equals(field.getForm().getMandatory())) {
@@ -437,17 +444,16 @@ public class ModelResponseValidator implements ResourceValidator {
     }
 
     /**
-     * Replaces the value found in {@link Object object}[{@link UiField field}.getName()] with null.
+     * Replaces the value found in {@link Object object}[{@link UiField field}.getName()], if the object is a map.
      *
-     * @param field  the field information
      * @param object the object to modify
-     * @param empty  condition to remove field
+     * @param field  the field information
+     * @param value  the new value
      */
-    void removeCompositeFieldIfEmpty(UiField field, Object object, boolean empty) {
-        if (field.getTypeInfo().getType() == FieldType.composite && empty) {
-            if (object instanceof LinkedHashMap) {
-                ((LinkedHashMap) object).put(field.getName(), null);
-            }
+    @SuppressWarnings("unchecked")
+    private void replaceFieldValue(Object object, UiField field, Object value) {
+        if (object instanceof LinkedHashMap<?, ?> map) {
+            ((Map<String, Object>) map).put(field.getName(), value);
         }
     }
 

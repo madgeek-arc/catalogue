@@ -41,6 +41,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.time.Duration;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
@@ -66,6 +67,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.http.HttpStatus;
@@ -598,6 +600,226 @@ class ModelResponseValidatorTest {
 
             assertEquals("/vocabularies/subdomains/optics", uri.getRawPath());
             assertEquals("parent=physics%26admin%3Dtrue%2Fx", uri.getRawQuery());
+        }
+    }
+
+    @Nested
+    class CompositeType {
+
+        private UiField domain;
+        private UiField subdomain;
+
+        @BeforeEach
+        void buildSubfields() {
+            domain = labelled(buildField("scientificDomain", FieldType.vocabulary, vocabulary("/vocabularies/domains")),
+                    "Scientific Domain");
+            VocabularyProperties subdomains = vocabulary("/vocabularies/subdomains?parent=PARENT");
+            UrlParameter parent = new UrlParameter();
+            parent.setPlaceholder("PARENT");
+            subdomains.setUrlParams(List.of(parent));
+            subdomain = labelled(buildField("scientificSubdomain", FieldType.vocabulary, subdomains),
+                    "Scientific Subdomain");
+            subdomain.getForm().setDependsOn(new FieldIdNameValue(null, "scientificDomain", null));
+            domain.getForm().setMandatory(true);
+            subdomain.getForm().setMandatory(true);
+        }
+
+        private VocabularyProperties vocabulary(String url) {
+            VocabularyProperties vocabulary = new VocabularyProperties();
+            vocabulary.setUrl(URI.create(url));
+            return vocabulary;
+        }
+
+        private UiField labelled(UiField field, String label) {
+            field.setLabel(StyledString.of(label));
+            return field;
+        }
+
+        private UiField composite(String name, String label, boolean mandatory, UiField... subFields) {
+            UiField field = labelled(buildField(name, FieldType.composite, new CustomProperties()), label);
+            field.getForm().setMandatory(mandatory);
+            field.setSubFields(List.of(subFields));
+            return field;
+        }
+
+        private UiField scientificDomains(boolean mandatory) {
+            UiField field = composite("scientificDomains", "Scientific Domains", mandatory, domain, subdomain);
+            stubModel(field);
+            lenient().when(modelService.getAllFields(any(Model.class))).thenReturn(List.of(field, domain, subdomain));
+            return field;
+        }
+
+        @SuppressWarnings("unchecked")
+        private LinkedHashMap<String, Object> json(String json) {
+            return objectMapper.readValue(json, LinkedHashMap.class);
+        }
+
+        @SuppressWarnings("unchecked")
+        private LinkedHashMap<String, Object> validate(String json) {
+            return (LinkedHashMap<String, Object>) validator.validate(json(json), "test-model");
+        }
+
+        private String rejection(String json) {
+            return assertThrows(ValidationException.class, () -> validate(json)).getMessage();
+        }
+
+        /** The URIs of the vocabulary lookups made, without the one recorded while stubbing the client. */
+        private List<String> vocabularyLookups() {
+            WebClient client = (WebClient) ReflectionTestUtils.getField(validator, "vocabularyClient");
+            ArgumentCaptor<URI> uris = ArgumentCaptor.forClass(URI.class);
+            verify(client.get(), atLeast(0)).uri(uris.capture());
+            return uris.getAllValues().stream().filter(Objects::nonNull).map(URI::toString).toList();
+        }
+
+        @Test
+        void optionalListWithAnEntryMissingAMandatorySubfieldIsRejected() {
+            scientificDomains(false);
+
+            assertEquals("Mandatory field 'testSection -> testGroup -> Scientific Domains -> Scientific Subdomain' is empty.",
+                    rejection("""
+                            {"scientificDomains": [{"scientificDomain": "natural_sciences"}]}"""));
+        }
+
+        @Test
+        void optionalListMayBeEmptyNullOrAbsent() {
+            scientificDomains(false);
+
+            assertDoesNotThrow(() -> validate("{\"scientificDomains\": []}"));
+            assertDoesNotThrow(() -> validate("{\"scientificDomains\": null}"));
+            assertDoesNotThrow(() -> validate("{}"));
+        }
+
+        @Test
+        void optionalListWithCompleteEntriesPasses() {
+            scientificDomains(false);
+
+            LinkedHashMap<String, Object> validated = validate("""
+                    {"scientificDomains": [{"scientificDomain": "natural_sciences", "scientificSubdomain": "physics"}]}""");
+
+            assertEquals(List.of(Map.of("scientificDomain", "natural_sciences", "scientificSubdomain", "physics")),
+                    validated.get("scientificDomains"));
+        }
+
+        @Test
+        void entriesWithoutValuesAreRemovedAndAnEmptiedListBecomesNull() {
+            scientificDomains(false);
+
+            assertNull(validate("{\"scientificDomains\": []}").get("scientificDomains"));
+            assertNull(validate("{\"scientificDomains\": [{}]}").get("scientificDomains"));
+            assertNull(validate("{\"scientificDomains\": [{\"scientificDomain\": \" \"}]}").get("scientificDomains"));
+            assertEquals(List.of(Map.of("scientificDomain", "natural_sciences", "scientificSubdomain", "physics")),
+                    validate("""
+                            {"scientificDomains": [{}, {"scientificDomain": "natural_sciences", "scientificSubdomain": "physics"}]}""")
+                            .get("scientificDomains"));
+        }
+
+        @Test
+        void mandatoryListWithAnEntryMissingAMandatorySubfieldIsRejected() {
+            scientificDomains(true);
+
+            assertEquals("Mandatory field 'testSection -> testGroup -> Scientific Domains -> Scientific Subdomain' is empty.",
+                    rejection("""
+                            {"scientificDomains": [{"scientificDomain": "natural_sciences", "scientificSubdomain": "physics"},
+                                                   {"scientificDomain": "natural_sciences"}]}"""));
+        }
+
+        @Test
+        void mandatoryListWithoutValuesIsRejected() {
+            scientificDomains(true);
+
+            String expected = "Mandatory field 'testSection -> testGroup -> Scientific Domains' is empty.";
+            assertEquals(expected, rejection("{\"scientificDomains\": []}"));
+            assertEquals(expected, rejection("{\"scientificDomains\": [{}]}"));
+        }
+
+        @Test
+        void subfieldsOfListEntriesAreTypeValidated() {
+            UiField count = buildField("count", FieldType.number, new NumberProperties());
+            stubModel(composite("entries", "Entries", false, count));
+
+            assertDoesNotThrow(() -> validate("{\"entries\": [{\"count\": \"3\"}]}"));
+            assertEquals("Field 'testSection -> testGroup -> Entries -> count' is invalid. Value 'many' is not a valid number",
+                    rejection("{\"entries\": [{\"count\": \"3\"}, {\"count\": \"many\"}]}"));
+        }
+
+        @Test
+        void optionalSingleCompositeIsCheckedLikeAListEntry() {
+            stubModel(composite("contact", "Contact", false,
+                    mandatoryString("name"), mandatoryString("email")));
+
+            assertEquals("Mandatory field 'testSection -> testGroup -> Contact -> email' is empty.",
+                    rejection("{\"contact\": {\"name\": \"Jane\"}}"));
+            assertDoesNotThrow(() -> validate("{\"contact\": {\"name\": \"Jane\", \"email\": \"jane@example.org\"}}"));
+            assertNull(validate("{\"contact\": {\"name\": \"\"}}").get("contact"));
+        }
+
+        private UiField mandatoryString(String name) {
+            UiField field = buildField(name, FieldType.string, new TextProperties());
+            field.getForm().setMandatory(true);
+            return field;
+        }
+
+        @Test
+        void compositesNestedInEntriesFollowTheSameRule() {
+            UiField identifier = composite("identifier", "Identifier", false,
+                    mandatoryString("id"), mandatoryString("scheme"));
+            stubModel(composite("affiliations", "Affiliations", false, mandatoryString("name"), identifier));
+
+            assertDoesNotThrow(() -> validate("{\"affiliations\": [{\"name\": \"Lab\"}]}"));
+            assertDoesNotThrow(() -> validate("""
+                    {"affiliations": [{"name": "Lab", "identifier": {"id": "1", "scheme": "ror"}}]}"""));
+            assertEquals("Mandatory field 'testSection -> testGroup -> Affiliations -> Identifier -> scheme' is empty.",
+                    rejection("{\"affiliations\": [{\"name\": \"Lab\", \"identifier\": {\"id\": \"1\"}}]}"));
+            assertEquals("Mandatory field 'testSection -> testGroup -> Affiliations -> name' is empty.",
+                    rejection("{\"affiliations\": [{\"identifier\": {\"id\": \"1\", \"scheme\": \"ror\"}}]}"));
+            assertNull(((Map<?, ?>) ((List<?>) validate("""
+                    {"affiliations": [{"name": "Lab", "identifier": {"id": ""}}]}""")
+                    .get("affiliations")).getFirst()).get("identifier"));
+        }
+
+        @Test
+        void dependentVocabularyIsLookedUpWithTheDomainOfItsOwnEntry() {
+            scientificDomains(false);
+
+            validate("""
+                    {"scientificDomains": [{"scientificDomain": "natural_sciences", "scientificSubdomain": "physics"},
+                                           {"scientificDomain": "humanities", "scientificSubdomain": "history"}]}""");
+
+            assertEquals(List.of(
+                            "http://localhost:8080/vocabularies/domains/natural_sciences",
+                            "http://localhost:8080/vocabularies/subdomains/physics?parent=natural_sciences",
+                            "http://localhost:8080/vocabularies/domains/humanities",
+                            "http://localhost:8080/vocabularies/subdomains/history?parent=humanities"),
+                    vocabularyLookups());
+        }
+
+        @Test
+        void mandatorySingleCompositeWithoutValuesIsRejected() {
+            stubModel(composite("contact", "Contact", true, mandatoryString("name")));
+
+            String expected = "Mandatory field 'testSection -> testGroup -> Contact' is empty.";
+            assertEquals(expected, rejection("{\"contact\": {}}"));
+            assertEquals(expected, rejection("{}"));
+        }
+
+        @Test
+        void mandatoryCompositeNestedInAFilledEntryIsRequired() {
+            UiField identifier = composite("identifier", "Identifier", true, mandatoryString("id"));
+            stubModel(composite("affiliations", "Affiliations", false, mandatoryString("name"), identifier));
+
+            assertEquals("Mandatory field 'testSection -> testGroup -> Affiliations -> Identifier' is empty.",
+                    rejection("{\"affiliations\": [{\"name\": \"Lab\"}]}"));
+            assertDoesNotThrow(() -> validate("{\"affiliations\": []}"));
+        }
+
+        @Test
+        void nullEntriesAreRemoved() {
+            scientificDomains(false);
+            assertNull(validate("{\"scientificDomains\": [null]}").get("scientificDomains"));
+
+            scientificDomains(true);
+            assertEquals("Mandatory field 'testSection -> testGroup -> Scientific Domains' is empty.",
+                    rejection("{\"scientificDomains\": [null]}"));
         }
     }
 
