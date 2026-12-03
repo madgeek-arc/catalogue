@@ -64,6 +64,7 @@ import reactor.netty.http.client.HttpClient;
 import gr.uoa.di.madgik.registry.domain.Paging;
 import gr.uoa.di.madgik.registry.domain.FacetFilter;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -525,7 +526,7 @@ class ModelResponseValidatorTest {
         return vocabulary;
     }
 
-    /** A vocabulary whose url parameters each take the value of the field named after the placeholder's '='. */
+    /** A vocabulary with url parameters given as "PLACEHOLDER=sourceField". */
     private VocabularyProperties vocabulary(String url, String... placeholderFromField) {
         VocabularyProperties vocabulary = vocabulary(url);
         List<UrlParameter> parameters = new java.util.ArrayList<>();
@@ -652,13 +653,157 @@ class ModelResponseValidatorTest {
         }
 
         @Test
-        void missingParameterValueIsRejectedWithoutALookup() {
+        void emptyParameterFieldIsLeftOutOfTheQuery() {
             stubModel(domain("domain"), composite("entries", "Entries", false, subdomain("domain")));
 
-            assertEquals("Field 'testSection -> testGroup -> Entries -> subdomain' is invalid. It requires a value for 'Domain'",
-                    rejection("""
-                            {"entries": [{"subdomain": "physics"}]}"""));
+            validate("""
+                    {"entries": [{"subdomain": "physics"}]}""");
+
+            assertEquals(List.of("http://localhost:8080/vocabularies/subdomains/physics"), vocabularyLookups());
+        }
+
+        @Test
+        void onlyTheQueryParameterOfTheEmptyFieldIsLeftOut() {
+            UiField item = buildField("item", FieldType.vocabulary,
+                    vocabulary("/vocabularies/items?a=FIRST&fixed=1&b=SECOND", "FIRST=first", "SECOND=second"));
+            stubModel(buildField("first", FieldType.string, new TextProperties()),
+                    buildField("second", FieldType.string, new TextProperties()), item);
+
+            validate("""
+                    {"second": "z", "item": "i"}""");
+
+            assertEquals(List.of("http://localhost:8080/vocabularies/items/i?fixed=1&b=z"), vocabularyLookups());
+        }
+
+        @Test
+        void emptyParameterFieldInThePathIsRejectedWithoutALookup() {
+            UiField id = buildField("id", FieldType.vocabulary, vocabulary("/api/TYPE/list", "TYPE=type"));
+            stubModel(labelled(buildField("type", FieldType.string, new TextProperties()), "Type"), id);
+
+            assertEquals("Field 'testSection -> testGroup -> id' is invalid. It cannot be looked up without a value for 'Type'",
+                    rejection("{\"id\": \"x\"}"));
             assertEquals(List.of(), vocabularyLookups());
+        }
+
+        @Test
+        void parameterInThePathIsEncoded() {
+            UiField id = buildField("id", FieldType.vocabulary, vocabulary("/api/TYPE/list", "TYPE=type"));
+            stubModel(buildField("type", FieldType.string, new TextProperties()), id);
+
+            validate("""
+                    {"type": "a/b", "id": "21.T1/x"}""");
+
+            assertEquals(List.of("http://localhost:8080/api/a%2Fb/list/21.T1/x"), vocabularyLookups());
+        }
+
+        @Test
+        void vocabularyValueThatIsAUrlNeedsNoParameter() {
+            UiField id = buildField("id", FieldType.vocabulary, vocabulary("/api/TYPE/list", "TYPE=type"));
+            stubModel(buildField("type", FieldType.string, new TextProperties()), id);
+
+            assertDoesNotThrow(() -> validate("{\"id\": \"https://vocab.example.org/x\"}"));
+            assertEquals(List.of(), vocabularyLookups());
+        }
+
+        @Test
+        void parameterWhosePlaceholderIsNotInTheUrlIsIgnored() {
+            stubModel(buildField("item", FieldType.vocabulary, vocabulary("/vocabularies/items", "ABSENT=unknown")));
+
+            validate("{\"item\": \"i\"}");
+
+            assertEquals(List.of("http://localhost:8080/vocabularies/items/i"), vocabularyLookups());
+        }
+
+        @Test
+        void placeholdersAreReplacedOnceLongestFirst() {
+            UiField item = buildField("item", FieldType.vocabulary,
+                    vocabulary("/vocabularies/items?a=P2&b=P", "P=first", "P2=second"));
+            stubModel(buildField("first", FieldType.string, new TextProperties()),
+                    buildField("second", FieldType.string, new TextProperties()), item);
+
+            validate("""
+                    {"first": "P2", "second": "2", "item": "i"}""");
+
+            assertEquals(List.of("http://localhost:8080/vocabularies/items/i?a=2&b=P2"), vocabularyLookups());
+        }
+
+        @Test
+        void parameterValueIsTrimmed() {
+            stubModel(domain("domain"), subdomain("domain"));
+
+            validate("""
+                    {"domain": " natural_sciences ", "subdomain": "physics"}""");
+
+            assertTrue(vocabularyLookups().contains(PHYSICS_IN_NATURAL_SCIENCES));
+        }
+
+        @Test
+        void compositeAsParameterFieldIsRejected() {
+            stubModel(composite("classification", "Classification", false, domain("domain")),
+                    subdomain("classification"));
+
+            assertEquals("Field 'testSection -> testGroup -> subdomain' is invalid. It depends on 'Classification', which is not a plain value",
+                    rejection("""
+                            {"classification": {"domain": "natural_sciences"}, "subdomain": "physics"}"""));
+        }
+
+        @Test
+        void sharedNameOrIdIsResolvedInTheEnclosingEntry() {
+            UiField otherCode = buildField("code", FieldType.string, new TextProperties());
+            UiField code = buildField("code", FieldType.string, new TextProperties());
+            UiField item = buildField("item", FieldType.vocabulary, vocabulary("/vocabularies/items?p=P", "P=code"));
+            stubModel(composite("a", "A", false, otherCode), composite("b", "B", false, code, item));
+            String resource = """
+                    {"a": {"code": "x"}, "b": {"code": "y", "item": "i"}}""";
+
+            validate(resource);
+            otherCode.setId("code");
+            code.setId("code");
+            validate(resource);
+
+            assertEquals(List.of("http://localhost:8080/vocabularies/items/i?p=y",
+                    "http://localhost:8080/vocabularies/items/i?p=y"), vocabularyLookups());
+        }
+
+        @Test
+        void fieldInsideNestedRepeatedCompositesIsReadFromItsOwnGroup() {
+            stubModel(composite("groups", "Groups", false,
+                    composite("domains", "Domains", false, domain("domain")), subdomain("domain")));
+
+            validate("""
+                    {"groups": [{"domains": [{"domain": "natural_sciences"}], "subdomain": "physics"},
+                                {"domains": [{"domain": "humanities"}], "subdomain": "history"}]}""");
+
+            List<String> lookups = vocabularyLookups();
+            assertTrue(lookups.contains(PHYSICS_IN_NATURAL_SCIENCES));
+            assertTrue(lookups.contains("http://localhost:8080/vocabularies/subdomains/history?parent=humanities"));
+        }
+
+        @Test
+        void tieInsideAnEntryIsRejectedEvenWhenATopLevelFieldSharesTheName() {
+            UiField item = buildField("item", FieldType.vocabulary, vocabulary("/vocabularies/items?p=P", "P=code"));
+            stubModel(buildField("code", FieldType.string, new TextProperties()),
+                    composite("c", "C", false,
+                            composite("a", "A", false, buildField("code", FieldType.string, new TextProperties())),
+                            composite("b", "B", false, buildField("code", FieldType.string, new TextProperties())),
+                            item));
+
+            assertEquals("Field 'testSection -> testGroup -> C -> item' is invalid. Its vocabulary depends on 'code', which is not a single field of the model",
+                    rejection("""
+                            {"code": "t", "c": {"a": {"code": "x"}, "b": {"code": "y"}, "item": "i"}}"""));
+        }
+
+        @Test
+        void idIsMatchedBeforeACloserName() {
+            UiField other = buildField("other", FieldType.string, new TextProperties());
+            other.setId("ref");
+            UiField item = buildField("item", FieldType.vocabulary, vocabulary("/vocabularies/items?p=P", "P=ref"));
+            stubModel(other, composite("b", "B", false, buildField("ref", FieldType.string, new TextProperties()), item));
+
+            validate("""
+                    {"other": "t", "b": {"ref": "x", "item": "i"}}""");
+
+            assertEquals(List.of("http://localhost:8080/vocabularies/items/i?p=t"), vocabularyLookups());
         }
 
         @Test
@@ -690,6 +835,80 @@ class ModelResponseValidatorTest {
                     {"domain": "natural_sciences", "subdomain": "physics"}""");
 
             assertTrue(vocabularyLookups().contains(PHYSICS_IN_NATURAL_SCIENCES));
+        }
+
+        @Test
+        void whitespaceOnlyParameterFieldIsLeftOutOfTheQuery() {
+            stubModel(domain("domain"), subdomain("domain"));
+
+            validate("""
+                    {"domain": "  ", "subdomain": "physics"}""");
+
+            assertEquals(List.of("http://localhost:8080/vocabularies/subdomains/physics"), vocabularyLookups());
+        }
+
+        @Test
+        void numericParameterFieldIsUsedAsText() {
+            stubModel(buildField("level", FieldType.number, new NumberProperties()), subdomain("level"));
+
+            validate("""
+                    {"level": 3, "subdomain": "physics"}""");
+
+            assertEquals(List.of("http://localhost:8080/vocabularies/subdomains/physics?parent=3"), vocabularyLookups());
+        }
+
+        @Test
+        void listFieldWithOneNonBlankValueIsUsed() {
+            stubModel(domain("domain"), subdomain("domain"));
+
+            validate("""
+                    {"domain": ["natural_sciences", " "], "subdomain": "physics"}""");
+
+            assertTrue(vocabularyLookups().contains(PHYSICS_IN_NATURAL_SCIENCES));
+        }
+
+        @Test
+        void blankDependentValueNeedsNoParameterInThePath() {
+            UiField id = buildField("id", FieldType.vocabulary, vocabulary("/api/TYPE/list", "TYPE=type"));
+            stubModel(buildField("type", FieldType.string, new TextProperties()), id);
+
+            assertDoesNotThrow(() -> validate("{\"id\": \" \"}"));
+            assertEquals(List.of(), vocabularyLookups());
+        }
+
+        @Test
+        void sharedNameOfSubfieldsIsAmbiguousOutsideTheirEntries() {
+            UiField item = buildField("item", FieldType.vocabulary, vocabulary("/vocabularies/items?p=P", "P=code"));
+            stubModel(composite("a", "A", false, buildField("code", FieldType.string, new TextProperties())),
+                    composite("b", "B", false, buildField("code", FieldType.string, new TextProperties())), item);
+
+            assertEquals("Field 'testSection -> testGroup -> item' is invalid. Its vocabulary depends on 'code', which is not a single field of the model",
+                    rejection("""
+                            {"a": {"code": "x"}, "b": {"code": "y"}, "item": "i"}"""));
+        }
+
+        @Test
+        void topLevelFieldIsChosenOverASubfieldSharingItsName() {
+            UiField item = buildField("item", FieldType.vocabulary, vocabulary("/vocabularies/items?p=P", "P=code"));
+            stubModel(buildField("code", FieldType.string, new TextProperties()),
+                    composite("b", "B", false, buildField("code", FieldType.string, new TextProperties())), item);
+
+            validate("""
+                    {"code": "x", "b": {"code": "y"}, "item": "i"}""");
+
+            assertEquals(List.of("http://localhost:8080/vocabularies/items/i?p=x"), vocabularyLookups());
+        }
+
+        @Test
+        void subfieldOfTheSameEntryIsChosenOverOneOfANestedComposite() {
+            UiField item = buildField("item", FieldType.vocabulary, vocabulary("/vocabularies/items?p=P", "P=code"));
+            stubModel(composite("b", "B", false, buildField("code", FieldType.string, new TextProperties()),
+                    composite("inner", "Inner", false, buildField("code", FieldType.string, new TextProperties())), item));
+
+            validate("""
+                    {"b": {"code": "x", "inner": {"code": "y"}, "item": "i"}}""");
+
+            assertEquals(List.of("http://localhost:8080/vocabularies/items/i?p=x"), vocabularyLookups());
         }
     }
 
@@ -739,10 +958,112 @@ class ModelResponseValidatorTest {
         @Test
         void parameterValueIsEncodedIntoItsPlaceholder() {
             URI uri = validator.vocabularyLookupUri(vocabulary("/vocabularies/subdomains?parent=PARENT"), "optics",
-                    Map.of("PARENT", "physics&admin=true/x"), path);
+                    Map.of("PARENT", new ModelResponseValidator.UrlParameterValue("physics&admin=true/x", "parent")), path);
 
             assertEquals("/vocabularies/subdomains/optics", uri.getRawPath());
             assertEquals("parent=physics%26admin%3Dtrue%2Fx", uri.getRawQuery());
+        }
+
+        private Map<String, ModelResponseValidator.UrlParameterValue> parent(String value) {
+            return Map.of("PARENT", new ModelResponseValidator.UrlParameterValue(value, "Parent"));
+        }
+
+        private String lookup(String url, Map<String, ModelResponseValidator.UrlParameterValue> parameters) {
+            return validator.vocabularyLookupUri(vocabulary(url), "physics", parameters, path).toString();
+        }
+
+        private String rejectedLookup(String url, Map<String, ModelResponseValidator.UrlParameterValue> parameters) {
+            return assertThrows(ValidationException.class, () -> lookup(url, parameters)).getMessage();
+        }
+
+        private static final String NO_PARENT = "Field 'field' is invalid. It cannot be looked up without a value for 'Parent'";
+
+        @Test
+        void encodedSpaceOfTheVocabularyPathIsKept() {
+            String url = "/api/vocabulary/types/Scientific%20subdomain?parent_id=PARENT";
+
+            assertEquals("http://localhost:8080/api/vocabulary/types/Scientific%20subdomain/physics?parent_id=natural%20sciences",
+                    lookup(url, parent("natural sciences")));
+            assertEquals("http://localhost:8080/api/vocabulary/types/Scientific%20subdomain/physics",
+                    lookup(url, parent(null)));
+        }
+
+        @Test
+        void leftOutParameterKeepsTheOtherPairsInOrder() {
+            assertEquals("http://localhost:8080/v/physics?a=1&c=3", lookup("/v?a=1&b=PARENT&c=3", parent(null)));
+            assertEquals("http://localhost:8080/v/physics?a=1", lookup("/v?a=1&b=PARENT", parent(null)));
+            assertEquals("http://localhost:8080/v/physics?c=3", lookup("/v?b=PARENT&c=3", parent(null)));
+        }
+
+        @Test
+        void trailingSeparatorDoesNotLeaveADanglingQuery() {
+            assertEquals("http://localhost:8080/v/physics", lookup("/v?b=PARENT&", parent(null)));
+        }
+
+        @Test
+        void pairsWithoutAValueAreKept() {
+            assertEquals("http://localhost:8080/v/physics?flag&a=", lookup("/v?flag&a=&b=PARENT", parent(null)));
+        }
+
+        @Test
+        void placeholderRepeatedInTheQueryIsReplacedOrLeftOutEverywhere() {
+            assertEquals("http://localhost:8080/v/physics?a=x&b=x", lookup("/v?a=PARENT&b=PARENT", parent("x")));
+            assertEquals("http://localhost:8080/v/physics?c=3", lookup("/v?a=PARENT&c=3&b=PARENT", parent(null)));
+        }
+
+        @Test
+        void placeholderWithoutAValueThatIsNotAWholeQueryValueIsRejected() {
+            assertEquals(NO_PARENT, rejectedLookup("/v?q=type:PARENT", parent(null)));
+            assertEquals(NO_PARENT, rejectedLookup("/v?PARENT=1", parent(null)));
+            assertEquals(NO_PARENT, rejectedLookup("/v?PARENT", parent(null)));
+            assertEquals(NO_PARENT, rejectedLookup("/v/PARENT?parent=PARENT", parent(null)));
+        }
+
+        @Test
+        void placeholderInPartOfAQueryValueOrKeyIsEncoded() {
+            assertEquals("http://localhost:8080/v/physics?q=type:a%3Ab", lookup("/v?q=type:PARENT", parent("a:b")));
+            assertEquals("http://localhost:8080/v/physics?x=1", lookup("/v?PARENT=1", parent("x")));
+        }
+
+        @Test
+        void vocabularyUrlThatIsOnlyAQueryIsResolvedAgainstTheBaseUrl() {
+            assertEquals("http://localhost:8080/physics?parent=x", lookup("?parent=PARENT", parent("x")));
+            assertEquals("http://localhost:8080/physics", lookup("?parent=PARENT", parent(null)));
+        }
+
+        @Test
+        void absoluteVocabularyUrlIsNotResolvedAgainstTheBaseUrl() {
+            assertEquals("https://vocab.example.org/v/physics?parent=x",
+                    lookup("https://vocab.example.org/v?parent=PARENT", parent("x")));
+            assertEquals("https://vocab.example.org/v/physics",
+                    lookup("https://vocab.example.org/v?parent=PARENT", parent(null)));
+        }
+
+        @Test
+        void placeholderInTheSchemeOrHostIsRejected() {
+            String rejected = "Field 'field' is invalid. Its vocabulary url takes the parameter 'PARENT' into its scheme or host";
+            for (String url : List.of("https://PARENT.example.org/v", "https://PARENT/v", "PARENT://example.org/v",
+                    "https://example.org:PARENT/v", "https://user@PARENT?q=1", "https://PARENT#x",
+                    "//PARENT/v", "https:PARENT/v", "x:/PARENT")) {
+                assertEquals(rejected, rejectedLookup(url, parent("169.254.169.254")), url);
+                assertEquals(rejected, rejectedLookup(url, parent(null)), url);
+            }
+        }
+
+        @Test
+        void placeholderInThePathOfAnAbsoluteUrlIsReplaced() {
+            assertEquals("https://example.org/v/x/physics", lookup("https://example.org/v/PARENT", parent("x")));
+        }
+
+        @Test
+        void placeholderInTheFragmentIsReplacedOrRejectedWithoutAValue() {
+            assertEquals("http://localhost:8080/v/physics#x", lookup("/v#PARENT", parent("x")));
+            assertEquals(NO_PARENT, rejectedLookup("/v#PARENT", parent(null)));
+        }
+
+        @Test
+        void parameterBeforeAFragmentIsLeftOut() {
+            assertEquals("http://localhost:8080/v/physics#top", lookup("/v?parent=PARENT#top", parent(null)));
         }
     }
 
@@ -902,6 +1223,146 @@ class ModelResponseValidatorTest {
             assertEquals("Mandatory field 'testSection -> testGroup -> Affiliations -> Identifier' is empty.",
                     rejection("{\"affiliations\": [{\"name\": \"Lab\"}]}"));
             assertDoesNotThrow(() -> validate("{\"affiliations\": []}"));
+        }
+
+        @Test
+        void mandatoryFlagsOfSubfieldsDecideWhatAFilledEntryNeeds() {
+            String domainOnly = "{\"scientificDomains\": [{\"scientificDomain\": \"natural_sciences\"}]}";
+            String subdomainOnly = "{\"scientificDomains\": [{\"scientificSubdomain\": \"physics\"}]}";
+            String domainMissing = "Mandatory field 'testSection -> testGroup -> Scientific Domains -> Scientific Domain' is empty.";
+            String subdomainMissing = "Mandatory field 'testSection -> testGroup -> Scientific Domains -> Scientific Subdomain' is empty.";
+
+            scientificDomains(false);
+            assertEquals(subdomainMissing, rejection(domainOnly));
+            assertEquals(domainMissing, rejection(subdomainOnly));
+
+            subdomain.getForm().setMandatory(false);
+            scientificDomains(false);
+            assertDoesNotThrow(() -> validate(domainOnly));
+            assertEquals(domainMissing, rejection(subdomainOnly));
+
+            domain.getForm().setMandatory(false);
+            subdomain.getForm().setMandatory(true);
+            scientificDomains(false);
+            assertEquals(subdomainMissing, rejection(domainOnly));
+            assertDoesNotThrow(() -> validate(subdomainOnly));
+
+            subdomain.getForm().setMandatory(false);
+            scientificDomains(false);
+            assertDoesNotThrow(() -> validate(domainOnly));
+            assertDoesNotThrow(() -> validate(subdomainOnly));
+            assertTrue(vocabularyLookups().contains("http://localhost:8080/vocabularies/subdomains/physics"));
+        }
+
+        @Test
+        void plainValueInPlaceOfAnEntryIsRejected() {
+            stubModel(composite("contact", "Contact", false, mandatoryString("name")),
+                    composite("entries", "Entries", false, mandatoryString("name")));
+
+            String contact = "Field 'testSection -> testGroup -> Contact' is invalid. Expected an object of its subfields";
+            assertEquals(contact + ", found 'MIT'", rejection("{\"contact\": \"MIT\"}"));
+            assertEquals(contact + ", found '3'", rejection("{\"contact\": 3}"));
+            assertEquals("Field 'testSection -> testGroup -> Entries' is invalid. Expected an object of its subfields, found 'MIT'",
+                    rejection("{\"entries\": [{\"name\": \"a\"}, \"MIT\"]}"));
+            assertNull(validate("{\"contact\": \" \", \"entries\": [\"\"]}").get("contact"));
+        }
+
+        @Test
+        void booleanOrNumberInPlaceOfAnEntryIsRejected() {
+            stubModel(composite("contact", "Contact", false, mandatoryString("name")));
+
+            String expected = "Field 'testSection -> testGroup -> Contact' is invalid. Expected an object of its subfields, found ";
+            assertEquals(expected + "'false'", rejection("{\"contact\": false}"));
+            assertEquals(expected + "'0'", rejection("{\"contact\": 0}"));
+            assertEquals(expected + "'true'", rejection("{\"contact\": [true]}"));
+        }
+
+        @Test
+        void plainValueInPlaceOfAMandatoryEntryIsReportedAsSuch() {
+            stubModel(composite("contact", "Contact", true, mandatoryString("name")));
+
+            assertEquals("Field 'testSection -> testGroup -> Contact' is invalid. Expected an object of its subfields, found 'MIT'",
+                    rejection("{\"contact\": \"MIT\"}"));
+        }
+
+        @Test
+        void nestedListInPlaceOfAnEntryIsRejectedUnlessEmpty() {
+            stubModel(composite("entries", "Entries", false, mandatoryString("name")));
+
+            assertEquals("Field 'testSection -> testGroup -> Entries' is invalid. Expected an object of its subfields, found '[{name=a}]'",
+                    rejection("{\"entries\": [[{\"name\": \"a\"}]]}"));
+            assertNull(validate("{\"entries\": [[], [\" \"], {}]}").get("entries"));
+        }
+
+        @Test
+        void plainValueInPlaceOfANestedEntryIsRejectedWithItsPath() {
+            stubModel(composite("affiliations", "Affiliations", false,
+                    composite("identifier", "Identifier", false, mandatoryString("id"))));
+
+            assertEquals("Field 'testSection -> testGroup -> Affiliations -> Identifier' is invalid. Expected an object of its subfields, found 'ror'",
+                    rejection("{\"affiliations\": [{\"identifier\": \"ror\"}]}"));
+        }
+
+        @Test
+        void optionalListNestedInAFilledEntryFollowsTheSameRule() {
+            UiField roles = composite("roles", "Roles", false, mandatoryString("role"),
+                    buildField("note", FieldType.string, new TextProperties()));
+            stubModel(composite("people", "People", false, mandatoryString("name"), roles));
+
+            assertEquals("Mandatory field 'testSection -> testGroup -> People -> Roles -> role' is empty.",
+                    rejection("{\"people\": [{\"name\": \"Jane\", \"roles\": [{\"note\": \"lead\"}]}]}"));
+            assertEquals("Mandatory field 'testSection -> testGroup -> People -> name' is empty.",
+                    rejection("{\"people\": [{\"roles\": [{\"role\": \"pi\"}]}]}"));
+            Map<?, ?> person = (Map<?, ?>) ((List<?>) validate("""
+                    {"people": [{"name": "Jane", "roles": [{}, {"note": " "}]}]}""").get("people")).getFirst();
+            assertNull(person.get("roles"));
+        }
+
+        @Test
+        void providedFalseFillsAnEntryButAnAbsentFieldDoesNot() {
+            stubModel(composite("entries", "Entries", false, mandatoryString("name"),
+                    buildField("active", FieldType.bool, new CustomProperties())));
+
+            assertEquals("Mandatory field 'testSection -> testGroup -> Entries -> name' is empty.",
+                    rejection("{\"entries\": [{\"active\": false}]}"));
+            assertNull(validate("{\"entries\": [{}]}").get("entries"));
+            assertNull(validate("{\"entries\": [{\"active\": null}]}").get("entries"));
+        }
+
+        @Test
+        void nestedCompositeHoldingOnlyFalseFillsTheEntry() {
+            stubModel(composite("entries", "Entries", false, mandatoryString("name"),
+                    composite("flags", "Flags", false, buildField("active", FieldType.bool, new CustomProperties()))));
+
+            assertEquals("Mandatory field 'testSection -> testGroup -> Entries -> name' is empty.",
+                    rejection("{\"entries\": [{\"flags\": {\"active\": false}}]}"));
+        }
+
+        @Test
+        void keysThatAreNotSubfieldsDoNotFillAnEntry() {
+            stubModel(composite("entries", "Entries", false, mandatoryString("name"),
+                    composite("inner", "Inner", false, mandatoryString("id"))));
+
+            assertNull(validate("{\"entries\": [{\"_uiKey\": \"x\"}]}").get("entries"));
+            assertNull(validate("{\"entries\": [{\"inner\": {\"_uiKey\": \"x\"}}]}").get("entries"));
+        }
+
+        @Test
+        void longPlainValueIsCutInTheMessage() {
+            stubModel(composite("contact", "Contact", false, mandatoryString("name")));
+            String value = "a".repeat(300);
+
+            assertEquals("Field 'testSection -> testGroup -> Contact' is invalid. Expected an object of its subfields, found '"
+                    + "a".repeat(100) + "...'", rejection("{\"contact\": \"" + value + "\"}"));
+        }
+
+        @Test
+        void mandatoryFalseInAFilledEntryIsAValue() {
+            UiField accepted = buildField("accepted", FieldType.bool, new CustomProperties());
+            accepted.getForm().setMandatory(true);
+            stubModel(composite("entries", "Entries", false, mandatoryString("name"), accepted));
+
+            assertDoesNotThrow(() -> validate("{\"entries\": [{\"name\": \"a\", \"accepted\": false}]}"));
         }
 
         @Test
