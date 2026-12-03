@@ -88,16 +88,68 @@ public class ModelResponseValidator implements ResourceValidator {
     private final ThreadLocal<ValidationContext> context = new ThreadLocal<>();
 
     /**
-     * The model of the resource being validated and the strict URL checks collected while walking its fields,
-     * keyed by URL so each distinct URL is checked once.
+     * The strict URL checks collected while walking the fields of a resource, keyed by URL so each distinct URL is
+     * checked once. It also locates every field of the resource's model, by id and by name, and keeps the resource root and the composite entries enclosing the field being validated, so the
+     * value of any other field can be read relative to it.
      */
     private static final class ValidationContext {
-        private final Model model;
         private final Map<String, PendingUrlCheck> pendingUrlChecks = new LinkedHashMap<>();
+        private final Map<String, FieldLocation> fieldsById = new HashMap<>();
+        private final Map<String, List<FieldLocation>> fieldsByName = new HashMap<>();
+        /** Innermost entry first. */
+        private final Deque<EntryScope> scopes = new ArrayDeque<>();
+        private Object root;
 
         private ValidationContext(Model model) {
-            this.model = model;
+            if (model.getSections() != null) {
+                indexSections(model.getSections(), List.of());
+            }
         }
+
+        private void indexSections(List<Section> sections, List<Section> enclosing) {
+            for (Section section : sections) {
+                List<Section> chain = append(enclosing, section);
+                if (section.getFields() != null) {
+                    indexFields(section.getFields(), chain, List.of());
+                }
+                if (section.getSubSections() != null) {
+                    indexSections(section.getSubSections(), chain);
+                }
+            }
+        }
+
+        private void indexFields(List<UiField> fields, List<Section> sections, List<UiField> composites) {
+            for (UiField field : fields) {
+                FieldLocation location = new FieldLocation(field, sections, composites);
+                if (field.getId() != null) {
+                    fieldsById.putIfAbsent(field.getId(), location);
+                }
+                if (field.getName() != null) {
+                    fieldsByName.computeIfAbsent(field.getName(), _ -> new ArrayList<>()).add(location);
+                }
+                if (field.getSubFields() != null && !field.getSubFields().isEmpty()) {
+                    indexFields(field.getSubFields(), sections, append(composites, field));
+                }
+            }
+        }
+
+        private static <E> List<E> append(List<E> list, E element) {
+            List<E> appended = new ArrayList<>(list);
+            appended.add(element);
+            return List.copyOf(appended);
+        }
+    }
+
+    /**
+     * Where a field sits in the model: the sections and the composite fields enclosing it, outermost first.
+     */
+    private record FieldLocation(UiField field, List<Section> sections, List<UiField> composites) {
+    }
+
+    /**
+     * A composite entry being validated: the composite field and the entry object.
+     */
+    private record EntryScope(UiField composite, Object entry) {
     }
 
     /**
@@ -326,10 +378,12 @@ public class ModelResponseValidator implements ResourceValidator {
      * @return {@link T}
      */
     private <T> T validateSections(T obj, List<Section> sections) {
-        return objectMapper.convertValue(
-                validateSections(objectMapper.convertValue(obj, LinkedHashMap.class), sections, null),
-                new TypeReference<T>() {}
-        );
+        LinkedHashMap<?, ?> root = objectMapper.convertValue(obj, LinkedHashMap.class);
+        ValidationContext ctx = context.get();
+        if (ctx != null) {
+            ctx.root = root;
+        }
+        return objectMapper.convertValue(validateSections(root, sections, null), new TypeReference<T>() {});
     }
 
     /**
@@ -394,7 +448,7 @@ public class ModelResponseValidator implements ResourceValidator {
                 if (value instanceof List<?> entries) {
                     List<Object> filledEntries = new ArrayList<>();
                     for (Object entry : entries) {
-                        boolean entryEmpty = validateFields(entry, field.getSubFields(), isMeaningful(entry), path);
+                        boolean entryEmpty = validateEntry(field, entry, path);
                         if (!entryEmpty) {
                             filledEntries.add(entry);
                         }
@@ -404,7 +458,7 @@ public class ModelResponseValidator implements ResourceValidator {
                         replaceFieldValue(object, field, fieldEmpty ? null : filledEntries);
                     }
                 } else {
-                    fieldEmpty = validateFields(value, field.getSubFields(), isMeaningful(value), path);
+                    fieldEmpty = validateEntry(field, value, path);
                     if (fieldEmpty) {
                         replaceFieldValue(object, field, null);
                     }
@@ -421,6 +475,25 @@ public class ModelResponseValidator implements ResourceValidator {
             path.pop();
         }
         return empty;
+    }
+
+    /**
+     * Validates one entry of a composite field, enforcing its mandatory subfields only if the entry holds a value.
+     *
+     * @return true if the entry holds no value
+     */
+    private boolean validateEntry(UiField composite, Object entry, Deque<String> path) {
+        ValidationContext ctx = context.get();
+        if (ctx != null) {
+            ctx.scopes.push(new EntryScope(composite, entry));
+        }
+        try {
+            return validateFields(entry, composite.getSubFields(), isMeaningful(entry), path);
+        } finally {
+            if (ctx != null) {
+                ctx.scopes.pop();
+            }
+        }
     }
 
     private Object getFieldValue(Object object, UiField field) throws NoSuchFieldException, IllegalAccessException {
@@ -537,13 +610,13 @@ public class ModelResponseValidator implements ResourceValidator {
             if (value == null) {
                 return false;
             }
-            return validateValueRecursive(value, field, path, obj);
+            return validateValueRecursive(value, field, path);
         }
         if (obj instanceof List<?> list) {
             boolean foundAny = false;
 
             for (Object item : list) {
-                boolean validated = validateValueRecursive(item, field, path, obj);
+                boolean validated = validateValueRecursive(item, field, path);
                 foundAny |= validated;
             }
             return foundAny;
@@ -551,19 +624,19 @@ public class ModelResponseValidator implements ResourceValidator {
         return false;
     }
 
-    private boolean validateValueRecursive(Object value, UiField field, Deque<String> path, Object obj) {
+    private boolean validateValueRecursive(Object value, UiField field, Deque<String> path) {
         if (value instanceof Map<?, ?> || value instanceof List<?>) {
             return containsAndValidatesValue(value, field, path);
         }
 
         if (value != null && !value.toString().isBlank()) {
-            checkValidation(value, field, path, obj); // must throw or record error
+            checkValidation(value, field, path); // must throw or record error
             return true;
         }
         return false;
     }
 
-    private void checkValidation(Object value, UiField field, Deque<String> path, Object obj) throws ValidationException {
+    private void checkValidation(Object value, UiField field, Deque<String> path) throws ValidationException {
         TypeInfo typeInfo = field.getTypeInfo();
         switch (typeInfo.getType()) {
             case email -> validatePattern(value, getPatternOrDefault(typeInfo, EMAIL_PATTERN), path);
@@ -581,7 +654,7 @@ public class ModelResponseValidator implements ResourceValidator {
                 }
             }
             // TODO: Vocabulary is scheduled to change
-            case vocabulary -> validateVocabulary(value, field, path, obj);
+            case vocabulary -> validateVocabulary(value, field, path);
             case string, largeText -> validateText(value, typeInfo, path);
             case number -> validateNumber(value, typeInfo, path);
             case date -> validateDate(value, typeInfo, path);
@@ -1115,28 +1188,7 @@ public class ModelResponseValidator implements ResourceValidator {
         return value == null ? null : value.replaceAll("\\p{Cntrl}", "_");
     }
 
-    private void validateVocabulary(Object value, UiField field, Deque<String> path, Object obj) {
-        String dependedOn = null;
-
-        // check for dependsOn field
-        if (field.getForm().getDependsOn() != null) {
-            FieldIdNameValue fieldIdNameValue = field.getForm().getDependsOn();
-            if (fieldIdNameValue != null) {
-                String dependsOnFieldName = field.getForm().getDependsOn().getName();
-                ValidationContext ctx = context.get();
-                List<UiField> fields = modelService.getAllFields(ctx != null ? ctx.model : null);
-                for (UiField uiField : fields) {
-                    //TODO: check fields for dependsOn too
-                    List<UiField> subfields = uiField.getSubFields();
-                    for (UiField subfield : subfields) {
-                        if (subfield.getName().equals(dependsOnFieldName)) {
-                            dependedOn = (String) ((LinkedHashMap) obj).get(dependsOnFieldName);
-                        }
-                    }
-                }
-            }
-        }
-
+    private void validateVocabulary(Object value, UiField field, Deque<String> path) {
         String stringValue = value.toString().trim();
         if (isValidUrl(stringValue)) {
             return;
@@ -1147,7 +1199,7 @@ public class ModelResponseValidator implements ResourceValidator {
                 return;
             }
 
-            URI uriToCall = vocabularyLookupUri(vocabProps, stringValue, dependedOn, path);
+            URI uriToCall = vocabularyLookupUri(vocabProps, stringValue, urlParameterValues(vocabProps, path), path);
             // only vocabularies with an absolute URL may be skipped while unavailable; lookups resolved against
             // the base url always fail when they can't be completed
             boolean acceptUnavailable = vocabProps.getUrl() != null && vocabProps.getUrl().isAbsolute()
@@ -1195,22 +1247,157 @@ public class ModelResponseValidator implements ResourceValidator {
     }
 
     /**
+     * Resolves the value of every url parameter of a vocabulary whose placeholder appears in its url, from the
+     * field the parameter names ({@code valueFromField}, a field id or name anywhere in the model).
+     *
+     * @return the values keyed by placeholder
+     * @throws ValidationException if a parameter names no field of the model, or its field has no value or more
+     *                             than one
+     */
+    private Map<String, String> urlParameterValues(VocabularyProperties vocabulary, Deque<String> path) {
+        Map<String, String> values = new LinkedHashMap<>();
+        ValidationContext ctx = context.get();
+        if (ctx == null || vocabulary.getUrlParams() == null) {
+            return values;
+        }
+        String url = vocabulary.getUrl().toString();
+        for (UrlParameter parameter : vocabulary.getUrlParams()) {
+            String placeholder = parameter.getPlaceholder();
+            String source = parameter.getValueFromField();
+            if (placeholder == null || placeholder.isEmpty() || source == null || !url.contains(placeholder)) {
+                continue;
+            }
+            FieldLocation location = locateField(ctx, source);
+            if (location == null) {
+                throw new ValidationException(String.format(
+                        "Field '%s' is invalid. Its vocabulary depends on '%s', which is not a single field of the model",
+                        prettyPrintPath(path), source));
+            }
+            List<Object> found = fieldValues(ctx, location);
+            String label = location.field().getLabel() != null && location.field().getLabel().getText() != null
+                    ? location.field().getLabel().getText() : source;
+            if (found.isEmpty()) {
+                throw new ValidationException(String.format(
+                        "Field '%s' is invalid. It requires a value for '%s'", prettyPrintPath(path), label));
+            }
+            if (found.size() > 1) {
+                throw new ValidationException(String.format(
+                        "Field '%s' is invalid. It depends on '%s', which has more than one value", prettyPrintPath(path), label));
+            }
+            values.put(placeholder, found.getFirst().toString());
+        }
+        return values;
+    }
+
+    /**
+     * Finds a field of the model by id, or else by name. Of several fields sharing the name, the one in the
+     * innermost composite entry being validated is chosen.
+     *
+     * @return the field's location, or null if none or several match
+     */
+    private static FieldLocation locateField(ValidationContext ctx, String reference) {
+        FieldLocation byId = ctx.fieldsById.get(reference);
+        if (byId != null) {
+            return byId;
+        }
+        List<FieldLocation> byName = ctx.fieldsByName.getOrDefault(reference, List.of());
+        if (byName.size() == 1) {
+            return byName.getFirst();
+        }
+        for (EntryScope scope : ctx.scopes) {
+            List<FieldLocation> inScope = byName.stream()
+                    .filter(location -> containsSame(location.composites(), scope.composite()))
+                    .toList();
+            if (inScope.size() == 1) {
+                return inScope.getFirst();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Reads the values of a field relative to the field being validated. The walk starts at the innermost
+     * composite entry that also encloses the target, so a field of the same entry resolves to that entry's value;
+     * otherwise it starts at the resource root, stepping into section objects where the resource has them.
+     *
+     * @return the distinct values found that are not blank
+     */
+    private List<Object> fieldValues(ValidationContext ctx, FieldLocation target) {
+        List<UiField> composites = target.composites();
+        List<Object> current = null;
+        int next = 0;
+        for (EntryScope scope : ctx.scopes) {
+            int index = indexOfSame(composites, scope.composite());
+            if (index >= 0) {
+                current = Collections.singletonList(scope.entry());
+                next = index + 1;
+                break;
+            }
+        }
+        if (current == null) {
+            Object object = ctx.root;
+            List<Section> sections = target.sections();
+            // a field's own section is not an object of the resource; only the sections enclosing it may be
+            for (int i = 0; i < sections.size() - 1; i++) {
+                if (object instanceof Map<?, ?> map && map.get(sections.get(i).getName()) != null) {
+                    object = map.get(sections.get(i).getName());
+                }
+            }
+            current = Collections.singletonList(object);
+        }
+        for (UiField composite : composites.subList(next, composites.size())) {
+            current = valuesOf(current, composite);
+        }
+        return valuesOf(current, target.field()).stream().filter(this::isMeaningful).distinct().toList();
+    }
+
+    /**
+     * The values of a field in each of the given objects, with list values flattened.
+     */
+    private static List<Object> valuesOf(List<Object> objects, UiField field) {
+        List<Object> values = new ArrayList<>();
+        for (Object object : objects) {
+            if (object instanceof Map<?, ?> map) {
+                Object value = map.get(field.getName());
+                if (value instanceof List<?> list) {
+                    values.addAll(list);
+                } else if (value != null) {
+                    values.add(value);
+                }
+            }
+        }
+        return values;
+    }
+
+    private static int indexOfSame(List<UiField> fields, UiField field) {
+        for (int i = 0; i < fields.size(); i++) {
+            if (fields.get(i) == field) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static boolean containsSame(List<UiField> fields, UiField field) {
+        return indexOfSame(fields, field) >= 0;
+    }
+
+    /**
      * Builds the URL that resolves {@code value} in the field's vocabulary: the vocabulary URL (resolved against
      * {@code catalogue-lib.model.validation.base-url} when relative) with {@code value} appended to its path, before
      * any query string. The value is split on {@code '/'} and each part is percent-encoded as a path segment, so
      * PIDs keep their {@code prefix/suffix} shape while characters such as {@code ?}, {@code #} and {@code %} stay
-     * inside the path. A {@code dependedOn} value replaces the first url parameter placeholder, fully encoded.
+     * inside the path. Each url parameter placeholder found in {@code parameters} is replaced by its value, fully
+     * encoded.
      *
      * @throws ValidationException if the value contains a {@code .} or {@code ..} segment
      */
-    URI vocabularyLookupUri(VocabularyProperties vocabulary, String value, String dependedOn, Deque<String> path) {
+    URI vocabularyLookupUri(VocabularyProperties vocabulary, String value, Map<String, String> parameters,
+                            Deque<String> path) {
         String vocabularyUrl = vocabulary.getUrl().toString();
-        List<UrlParameter> urlParams = vocabulary.getUrlParams();
-        if (urlParams != null && !urlParams.isEmpty() && dependedOn != null) {
-            String placeholder = urlParams.getFirst().getPlaceholder(); //FIXME: getFirst is wrong
-            if (placeholder != null && vocabularyUrl.contains(placeholder)) {
-                vocabularyUrl = vocabularyUrl.replace(placeholder, UriUtils.encode(dependedOn, StandardCharsets.UTF_8));
-            }
+        for (Map.Entry<String, String> parameter : parameters.entrySet()) {
+            vocabularyUrl = vocabularyUrl.replace(parameter.getKey(),
+                    UriUtils.encode(parameter.getValue(), StandardCharsets.UTF_8));
         }
         if (!URI.create(vocabularyUrl).isAbsolute()) {
             String baseUrl = properties.getModel().getValidation().getBaseUrl();

@@ -141,8 +141,6 @@ class ModelResponseValidatorTest {
             when(browsing.getResults()).thenReturn(List.of(testModel));
             when(modelService.browse(any(FacetFilter.class))).thenReturn(browsing);
 
-            lenient().when(modelService.getAllFields(any(Model.class))).thenReturn(List.of());
-
             LinkedHashMap<String, Object> resource;
             try (InputStream is = getClass().getClassLoader().getResourceAsStream("test-resource.json")) {
                 resource = objectMapper.readValue(is, LinkedHashMap.class);
@@ -521,22 +519,177 @@ class ModelResponseValidatorTest {
         return map;
     }
 
+    private VocabularyProperties vocabulary(String url) {
+        VocabularyProperties vocabulary = new VocabularyProperties();
+        vocabulary.setUrl(URI.create(url));
+        return vocabulary;
+    }
+
+    /** A vocabulary whose url parameters each take the value of the field named after the placeholder's '='. */
+    private VocabularyProperties vocabulary(String url, String... placeholderFromField) {
+        VocabularyProperties vocabulary = vocabulary(url);
+        List<UrlParameter> parameters = new java.util.ArrayList<>();
+        for (String mapping : placeholderFromField) {
+            UrlParameter parameter = new UrlParameter();
+            parameter.setPlaceholder(mapping.substring(0, mapping.indexOf('=')));
+            parameter.setValueFromField(mapping.substring(mapping.indexOf('=') + 1));
+            parameters.add(parameter);
+        }
+        vocabulary.setUrlParams(parameters);
+        return vocabulary;
+    }
+
+    private UiField labelled(UiField field, String label) {
+        field.setLabel(StyledString.of(label));
+        return field;
+    }
+
+    private UiField composite(String name, String label, boolean mandatory, UiField... subFields) {
+        UiField field = labelled(buildField(name, FieldType.composite, new CustomProperties()), label);
+        field.getForm().setMandatory(mandatory);
+        field.setSubFields(List.of(subFields));
+        return field;
+    }
+
+    private UiField mandatoryString(String name) {
+        UiField field = buildField(name, FieldType.string, new TextProperties());
+        field.getForm().setMandatory(true);
+        return field;
+    }
+
+    @SuppressWarnings("unchecked")
+    private LinkedHashMap<String, Object> json(String json) {
+        return objectMapper.readValue(json, LinkedHashMap.class);
+    }
+
+    @SuppressWarnings("unchecked")
+    private LinkedHashMap<String, Object> validate(String json) {
+        return (LinkedHashMap<String, Object>) validator.validate(json(json), "test-model");
+    }
+
+    private String rejection(String json) {
+        return assertThrows(ValidationException.class, () -> validate(json)).getMessage();
+    }
+
+    /** The URIs of the vocabulary lookups made, without the one recorded while stubbing the client. */
+    private List<String> vocabularyLookups() {
+        WebClient client = (WebClient) ReflectionTestUtils.getField(validator, "vocabularyClient");
+        ArgumentCaptor<URI> uris = ArgumentCaptor.forClass(URI.class);
+        verify(client.get(), atLeast(0)).uri(uris.capture());
+        return uris.getAllValues().stream().filter(Objects::nonNull).map(URI::toString).toList();
+    }
+
     @Nested
-    class VocabularyDependsOn {
+    class VocabularyUrlParameters {
+
+        private UiField domain(String name) {
+            return labelled(buildField(name, FieldType.vocabulary, vocabulary("/vocabularies/domains")), "Domain");
+        }
+
+        private UiField subdomain(String parameterSource) {
+            return buildField("subdomain", FieldType.vocabulary,
+                    vocabulary("/vocabularies/subdomains?parent=PARENT", "PARENT=" + parameterSource));
+        }
+
+        private static final String PHYSICS_IN_NATURAL_SCIENCES =
+                "http://localhost:8080/vocabularies/subdomains/physics?parent=natural_sciences";
 
         @Test
-        void dependsOnLookupUsesTheModelFoundForThisValidation() {
-            VocabularyProperties vocabulary = new VocabularyProperties();
-            vocabulary.setUrl(URI.create("/vocabularies/subdomains"));
-            UiField field = buildField("subdomain", FieldType.vocabulary, vocabulary);
-            field.getForm().setDependsOn(new FieldIdNameValue(null, "domain", null));
-            stubSingleFieldModel(field);
-            when(modelService.getAllFields(any(Model.class))).thenReturn(List.of());
+        void topLevelFieldIsReadForAVocabularyInsideAComposite() {
+            stubModel(domain("domain"), composite("entries", "Entries", false, subdomain("domain")));
 
-            validator.validate(resource("subdomain", "physics"), "test-model");
+            validate("""
+                    {"domain": "natural_sciences", "entries": [{"subdomain": "physics"}]}""");
 
-            verify(modelService).getAllFields(argThat(model -> "test-model".equals(model.getId())));
-            verify(modelService, never()).get(anyString());
+            assertTrue(vocabularyLookups().contains(PHYSICS_IN_NATURAL_SCIENCES));
+            verify(modelService, never()).getAllFields(any());
+        }
+
+        @Test
+        void fieldOfAnotherCompositeIsRead() {
+            stubModel(composite("classification", "Classification", false, domain("domain")),
+                    composite("details", "Details", false, subdomain("domain")));
+
+            validate("""
+                    {"classification": {"domain": "natural_sciences"}, "details": {"subdomain": "physics"}}""");
+
+            assertTrue(vocabularyLookups().contains(PHYSICS_IN_NATURAL_SCIENCES));
+        }
+
+        @Test
+        void fieldIsReadFromAResourceWrappedBySection() {
+            stubModel(domain("domain"), subdomain("domain"));
+
+            validate("""
+                    {"testSection": {"domain": "natural_sciences", "subdomain": "physics"}}""");
+
+            assertTrue(vocabularyLookups().contains(PHYSICS_IN_NATURAL_SCIENCES));
+        }
+
+        @Test
+        void fieldIsFoundByIdBeforeName() {
+            UiField domain = domain("domainCode");
+            domain.setId("field-domain");
+            stubModel(domain, subdomain("field-domain"));
+
+            validate("""
+                    {"domainCode": "natural_sciences", "subdomain": "physics"}""");
+
+            assertTrue(vocabularyLookups().contains(PHYSICS_IN_NATURAL_SCIENCES));
+        }
+
+        @Test
+        void everyParameterIsReplaced() {
+            UiField item = buildField("item", FieldType.vocabulary,
+                    vocabulary("/vocabularies/items?a=FIRST&b=SECOND", "FIRST=first", "SECOND=second"));
+            stubModel(buildField("first", FieldType.string, new TextProperties()),
+                    buildField("second", FieldType.string, new TextProperties()), item);
+
+            validate("""
+                    {"first": "x y", "second": "z", "item": "i"}""");
+
+            assertEquals(List.of("http://localhost:8080/vocabularies/items/i?a=x%20y&b=z"), vocabularyLookups());
+        }
+
+        @Test
+        void missingParameterValueIsRejectedWithoutALookup() {
+            stubModel(domain("domain"), composite("entries", "Entries", false, subdomain("domain")));
+
+            assertEquals("Field 'testSection -> testGroup -> Entries -> subdomain' is invalid. It requires a value for 'Domain'",
+                    rejection("""
+                            {"entries": [{"subdomain": "physics"}]}"""));
+            assertEquals(List.of(), vocabularyLookups());
+        }
+
+        @Test
+        void fieldWithSeveralValuesIsRejected() {
+            stubModel(composite("domains", "Domains", false, domain("domain")), subdomain("domain"));
+
+            assertEquals("Field 'testSection -> testGroup -> subdomain' is invalid. It depends on 'Domain', which has more than one value",
+                    rejection("""
+                            {"domains": [{"domain": "natural_sciences"}, {"domain": "humanities"}], "subdomain": "physics"}"""));
+            assertDoesNotThrow(() -> validate("""
+                    {"domains": [{"domain": "natural_sciences"}, {"domain": "natural_sciences"}], "subdomain": "physics"}"""));
+        }
+
+        @Test
+        void parameterNamingNoFieldIsRejected() {
+            stubModel(subdomain("unknown"));
+
+            assertEquals("Field 'testSection -> testGroup -> subdomain' is invalid. Its vocabulary depends on 'unknown', which is not a single field of the model",
+                    rejection("{\"subdomain\": \"physics\"}"));
+        }
+
+        @Test
+        void fieldsWithoutSubFieldsAreIndexed() {
+            UiField domain = domain("domain");
+            domain.setSubFields(null);
+            stubModel(domain, subdomain("domain"));
+
+            validate("""
+                    {"domain": "natural_sciences", "subdomain": "physics"}""");
+
+            assertTrue(vocabularyLookups().contains(PHYSICS_IN_NATURAL_SCIENCES));
         }
     }
 
@@ -545,36 +698,30 @@ class ModelResponseValidatorTest {
 
         private final java.util.ArrayDeque<String> path = new java.util.ArrayDeque<>(List.of("field"));
 
-        private VocabularyProperties vocabulary(String url) {
-            VocabularyProperties vocabulary = new VocabularyProperties();
-            vocabulary.setUrl(URI.create(url));
-            return vocabulary;
-        }
-
         @Test
         void relativeVocabularyUrlIsResolvedAgainstTheBaseUrl() {
-            URI uri = validator.vocabularyLookupUri(vocabulary("vocabularies/domains"), "physics", null, path);
+            URI uri = validator.vocabularyLookupUri(vocabulary("vocabularies/domains"), "physics", Map.of(), path);
 
             assertEquals("http://localhost:8080/vocabularies/domains/physics", uri.toString());
         }
 
         @Test
         void pidKeepsItsSlash() {
-            URI uri = validator.vocabularyLookupUri(vocabulary("https://vocab.example.org/pids"), "21.T15999/EnMoNU00", null, path);
+            URI uri = validator.vocabularyLookupUri(vocabulary("https://vocab.example.org/pids"), "21.T15999/EnMoNU00", Map.of(), path);
 
             assertEquals("https://vocab.example.org/pids/21.T15999/EnMoNU00", uri.toString());
         }
 
         @Test
         void valueIsAppendedBeforeTheVocabularyQueryString() {
-            URI uri = validator.vocabularyLookupUri(vocabulary("/api/records/list?federation=true"), "abc", null, path);
+            URI uri = validator.vocabularyLookupUri(vocabulary("/api/records/list?federation=true"), "abc", Map.of(), path);
 
             assertEquals("http://localhost:8080/api/records/list/abc?federation=true", uri.toString());
         }
 
         @Test
         void reservedCharactersOfTheValueStayInThePath() {
-            URI uri = validator.vocabularyLookupUri(vocabulary("/vocabularies"), "a?admin=true#x %41", null, path);
+            URI uri = validator.vocabularyLookupUri(vocabulary("/vocabularies"), "a?admin=true#x %41", Map.of(), path);
 
             assertEquals("/vocabularies/a%3Fadmin=true%23x%20%2541", uri.getRawPath());
             assertNull(uri.getRawQuery());
@@ -584,19 +731,15 @@ class ModelResponseValidatorTest {
         @Test
         void dotSegmentsAreRejected() {
             assertThrows(ValidationException.class,
-                    () -> validator.vocabularyLookupUri(vocabulary("/vocabularies/domains"), "../../admin", null, path));
+                    () -> validator.vocabularyLookupUri(vocabulary("/vocabularies/domains"), "../../admin", Map.of(), path));
             assertThrows(ValidationException.class,
-                    () -> validator.vocabularyLookupUri(vocabulary("/vocabularies/domains"), "a/./b", null, path));
+                    () -> validator.vocabularyLookupUri(vocabulary("/vocabularies/domains"), "a/./b", Map.of(), path));
         }
 
         @Test
-        void dependedOnValueIsEncodedIntoThePlaceholder() {
-            VocabularyProperties vocabulary = vocabulary("/vocabularies/subdomains?parent=PARENT");
-            UrlParameter parameter = new UrlParameter();
-            parameter.setPlaceholder("PARENT");
-            vocabulary.setUrlParams(List.of(parameter));
-
-            URI uri = validator.vocabularyLookupUri(vocabulary, "optics", "physics&admin=true/x", path);
+        void parameterValueIsEncodedIntoItsPlaceholder() {
+            URI uri = validator.vocabularyLookupUri(vocabulary("/vocabularies/subdomains?parent=PARENT"), "optics",
+                    Map.of("PARENT", "physics&admin=true/x"), path);
 
             assertEquals("/vocabularies/subdomains/optics", uri.getRawPath());
             assertEquals("parent=physics%26admin%3Dtrue%2Fx", uri.getRawQuery());
@@ -613,62 +756,17 @@ class ModelResponseValidatorTest {
         void buildSubfields() {
             domain = labelled(buildField("scientificDomain", FieldType.vocabulary, vocabulary("/vocabularies/domains")),
                     "Scientific Domain");
-            VocabularyProperties subdomains = vocabulary("/vocabularies/subdomains?parent=PARENT");
-            UrlParameter parent = new UrlParameter();
-            parent.setPlaceholder("PARENT");
-            subdomains.setUrlParams(List.of(parent));
-            subdomain = labelled(buildField("scientificSubdomain", FieldType.vocabulary, subdomains),
+            subdomain = labelled(buildField("scientificSubdomain", FieldType.vocabulary,
+                    vocabulary("/vocabularies/subdomains?parent=PARENT", "PARENT=scientificDomain")),
                     "Scientific Subdomain");
-            subdomain.getForm().setDependsOn(new FieldIdNameValue(null, "scientificDomain", null));
             domain.getForm().setMandatory(true);
             subdomain.getForm().setMandatory(true);
-        }
-
-        private VocabularyProperties vocabulary(String url) {
-            VocabularyProperties vocabulary = new VocabularyProperties();
-            vocabulary.setUrl(URI.create(url));
-            return vocabulary;
-        }
-
-        private UiField labelled(UiField field, String label) {
-            field.setLabel(StyledString.of(label));
-            return field;
-        }
-
-        private UiField composite(String name, String label, boolean mandatory, UiField... subFields) {
-            UiField field = labelled(buildField(name, FieldType.composite, new CustomProperties()), label);
-            field.getForm().setMandatory(mandatory);
-            field.setSubFields(List.of(subFields));
-            return field;
         }
 
         private UiField scientificDomains(boolean mandatory) {
             UiField field = composite("scientificDomains", "Scientific Domains", mandatory, domain, subdomain);
             stubModel(field);
-            lenient().when(modelService.getAllFields(any(Model.class))).thenReturn(List.of(field, domain, subdomain));
             return field;
-        }
-
-        @SuppressWarnings("unchecked")
-        private LinkedHashMap<String, Object> json(String json) {
-            return objectMapper.readValue(json, LinkedHashMap.class);
-        }
-
-        @SuppressWarnings("unchecked")
-        private LinkedHashMap<String, Object> validate(String json) {
-            return (LinkedHashMap<String, Object>) validator.validate(json(json), "test-model");
-        }
-
-        private String rejection(String json) {
-            return assertThrows(ValidationException.class, () -> validate(json)).getMessage();
-        }
-
-        /** The URIs of the vocabulary lookups made, without the one recorded while stubbing the client. */
-        private List<String> vocabularyLookups() {
-            WebClient client = (WebClient) ReflectionTestUtils.getField(validator, "vocabularyClient");
-            ArgumentCaptor<URI> uris = ArgumentCaptor.forClass(URI.class);
-            verify(client.get(), atLeast(0)).uri(uris.capture());
-            return uris.getAllValues().stream().filter(Objects::nonNull).map(URI::toString).toList();
         }
 
         @Test
@@ -751,12 +849,6 @@ class ModelResponseValidatorTest {
                     rejection("{\"contact\": {\"name\": \"Jane\"}}"));
             assertDoesNotThrow(() -> validate("{\"contact\": {\"name\": \"Jane\", \"email\": \"jane@example.org\"}}"));
             assertNull(validate("{\"contact\": {\"name\": \"\"}}").get("contact"));
-        }
-
-        private UiField mandatoryString(String name) {
-            UiField field = buildField(name, FieldType.string, new TextProperties());
-            field.getForm().setMandatory(true);
-            return field;
         }
 
         @Test
