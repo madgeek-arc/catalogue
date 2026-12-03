@@ -1176,6 +1176,60 @@ class ModelResponseValidatorTest {
             return field;
         }
 
+        private static Form mandatoryForm() {
+            Form form = new Form();
+            form.setMandatory(true);
+            return form;
+        }
+
+        /** A mandatory, repeatable composite 'creators' with mandatory firstName and lastName subfields. */
+        private void stubCreators() {
+            UiField firstName = buildField("firstName", FieldType.string, new CustomProperties());
+            firstName.setForm(mandatoryForm());
+            UiField lastName = buildField("lastName", FieldType.string, new CustomProperties());
+            lastName.setForm(mandatoryForm());
+            UiField creators = buildField("creators", FieldType.composite, new CustomProperties());
+            creators.setForm(mandatoryForm());
+            creators.setSubFields(List.of(firstName, lastName));
+            stubSingleFieldModel(creators);
+        }
+
+        private LinkedHashMap<String, Object> creator(String firstName, String lastName) {
+            LinkedHashMap<String, Object> creator = new LinkedHashMap<>();
+            creator.put("firstName", firstName);
+            if (lastName != null) {
+                creator.put("lastName", lastName);
+            }
+            return creator;
+        }
+
+        @Test
+        void listComposite_missingMandatorySubfield_isRejected() {
+            stubCreators();
+            assertThrows(ValidationException.class, () -> validator.validate(
+                    resource("creators", List.of(creator("Ada", null))), "test"));
+        }
+
+        @Test
+        void listComposite_missingMandatorySubfieldInSecondEntry_isRejected() {
+            stubCreators();
+            assertThrows(ValidationException.class, () -> validator.validate(
+                    resource("creators", List.of(creator("Ada", "Lovelace"), creator("Alan", null))), "test"));
+        }
+
+        @Test
+        void listComposite_allSubfieldsPresent_passes() {
+            stubCreators();
+            assertDoesNotThrow(() -> validator.validate(
+                    resource("creators", List.of(creator("Ada", "Lovelace"), creator("Alan", "Turing"))), "test"));
+        }
+
+        @Test
+        void singleComposite_missingMandatorySubfield_isRejected() {
+            stubCreators();
+            assertThrows(ValidationException.class, () -> validator.validate(
+                    resource("creators", creator("Ada", null)), "test"));
+        }
         @Test
         void subFieldsWithoutLabel_doNotBreakValidation() {
             UiField checkbox = buildField("football", FieldType.checkbox, new CustomProperties());
